@@ -115,7 +115,7 @@ class Drawing:
         except ImportError:
             return
         s = self.t['drawing']['marks']
-        d, gap = float(s['north_pt']), float(s['north_gap_pt'])
+        d, gap = sheet.north_d(s), float(s['north_gap_pt'])
         room = (x1 - x0) * self.k - gap - d
         longest = min(sheet.max_pt(s) if bar_m is None else bar_m * 72 / 25.4 * 1000 / self.scale * (1 + 1e-9), room)
         a = math.radians(north_deg)

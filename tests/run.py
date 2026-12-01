@@ -140,6 +140,52 @@ def older_rhino_tests():
 older_rhino_tests()
 
 
+def perspective_unit_tests():
+    from copy import copy
+    from unittest.mock import MagicMock, Mock
+    export = load_hidden_lines()
+    g = export.G
+    g.Transform = types.SimpleNamespace(Identity=1, Scale=Mock())
+    g.HiddenLineDrawingParameters = Mock
+    g.BoundingBox = Mock()
+    g.BoundingBox.Empty.Diagonal = types.SimpleNamespace(X=1, Y=1, Z=1)
+    g.Box = Mock()
+    export.Rhino.DocObjects = types.SimpleNamespace(ViewportInfo=copy)
+    xf = MagicMock()
+    xf.__mul__.side_effect = lambda p: p
+    xf.__getitem__.side_effect = lambda ij: float(ij == (2, 2))
+    solid = Mock(IsSolid=True)
+    solid.GetBoundingBox.return_value.GetCorners.return_value = [types.SimpleNamespace(Z=-300)]
+    view = types.SimpleNamespace(TargetPoint=None, FrustumNear=0.3, FrustumFar=4000)
+    for units in ((-1, -1), (150, -1), (-1, 150), (150, 150)):
+        calls = []
+
+        def compute(hp, threaded):
+            vp, = hp.SetViewport.call_args.args
+            calls.append((vp.TargetPoint, hp.AbsoluteTolerance))
+            unit = units[min(len(calls) - 1, len(units) - 1)]
+            return types.SimpleNamespace(WorldToHiddenLine={(3, j): -1.0 / unit if j == 2 else 0.0 for j in range(4)})
+
+        g.HiddenLineDrawing = types.SimpleNamespace(Compute=compute)
+        export.segments_of = lambda *args: []
+        st = dict(objs=[dict(group='body', kind='brep', geom=solid)], vi=view, xf=xf, dir=-1,
+                  persp=dict(cam=0, near=0.3, L=300), tol=0.001, contacts=[], planes=[], log=[], segs=[])
+        export.hld_one(dict(groups=[dict(id='body')]), st, 'main')
+        expected = [(None, 0.0005)] * len(units)
+        if units[-1] < 0:
+            expected.append((-300, 0.001))
+            scale = g.Transform.Scale.call_args.args[1]
+            shift = view.FrustumNear * view.FrustumFar * (1 / scale - 1) / 300
+            ok(math.isclose(shift, export.BIAS * st['tol']),
+               f'export: after units {units}, the explicit target moves a surface curve at the far depth by the hld bias')
+        ok(calls == expected and st['hld_c'] == (1 if units[-1] < 0 else 0.5) and view.TargetPoint is None,
+           f'export: perspective units {units} from the box and solid use a positive tolerance and chord scale, '
+           f'with a separate target plane only for an invalid unit: {calls}')
+
+
+perspective_unit_tests()
+
+
 def mirrored_block_tests():
     """geoms() on nested blocks placed mirrored, with stand-ins that orient as RhinoCommon 8.35 does: Transform by a
     mirror turns a brep's or a mesh's faces against its definition's, Flip turns them back"""

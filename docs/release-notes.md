@@ -1,11 +1,15 @@
-HL 0.1.6: HL now runs on Rhino 9, thanks to [Laurenzooo](https://github.com/Laurenzooo) ([pull request 2](https://github.com/kenny-t-vo/hidden-lines/pull/2)). On Rhino 9's Python 3.13, 0.1.5 stopped as soon as it started, while trying to build numpy 2.0.2 from source. This was tested on the Rhino 9 beta for Mac on Apple silicon, 9.0.26293, on a demo model and part of a real one. Rhino 9 on Windows has not been run.
+HL 0.1.7 fixes two faults found in a model a user sent.
 
-A layer whose name holds a character DXF does not allow, such as `Gypsum/Drywall`, no longer stops the drawing when the line weights come from your layers. The DXF's layer name takes a dash in its place. On Rhino 8, every other drawing is the same as 0.1.5's.
+**Perspectives.** In some perspective views, HL drew lines across the middle of faces and left out edges that should show, such as a step's riser. In those views Rhino's hidden-line engine reports a depth unit of -1, and HL passed it a negative tolerance. HL now sets the view's target plane itself in that case. Every other drawing tried comes out as in 0.1.6: 35 recorded drawings, byte for byte.
+
+**Choosing a role on Windows.** Picking a layer's role under **Draws as** could keep the old one: on Windows the list saved the cell before the pick reached it, so a layer guessed as Leave out stayed left out and Draw said every layer was left out. Picks by mouse and by keyboard now take. This was checked on Windows 11 with Rhino 8.35; on a Mac the list behaves as before.
+
+Messages about a folder HL cannot save in now point to **Save files in**, which is no longer under Advanced.
 
 To update from an earlier version, click Update for HiddenLines in the Package Manager and restart Rhino; HL keeps the Python and packages it downloaded and does not ask again. To install it, type `PackageManager` in Rhino, search for **HiddenLines**, click Install, and restart Rhino. Or download the package for your computer from the assets below:
 
-- `hiddenlines-0.1.6-rh8_0-mac.yak`: a Mac, Apple silicon or Intel
-- `hiddenlines-0.1.6-rh8_0-win.yak`: Windows 10 or 11
+- `hiddenlines-0.1.7-rh8_0-mac.yak`: a Mac, Apple silicon or Intel
+- `hiddenlines-0.1.7-rh8_0-win.yak`: Windows 10 or 11
 
 **Mac.** Double-click the file. Rhino opens and installs it without showing a window; its command line says "Successfully installed HiddenLines". Quit Rhino and open it again.
 

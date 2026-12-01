@@ -81,7 +81,8 @@ In order:
             surface they lie on cannot hide them, as the ground hid the base of a trunk standing on it , and their depth is put back after:
             in a parallel view by BIAS tolerances along it, in a perspective by a scaling about the camera, which keeps
             their projection where it is. The engine computes a perspective in a projective space whose depth unit is
-            half the scene's farthest depth (c), measured on Rhino 8; its tolerance and the scaling are set from c
+            about half the scene's farthest depth (c), measured on Rhino 8; its tolerance and the scaling are set from c.
+            For a nonpositive automatic unit the target plane is set at the view's focal depth instead.
   rings     with clip planes, each closed solid's cut by each plane facing the camera, from the model
             (Intersection.BrepPlane, MeshPlane), exact and closed, clipped by the other planes and in a perspective by
             the view: the engine's cut segments left one home's bottom edge out on the P2 site model, where the home
@@ -1025,6 +1026,8 @@ def hld_one(req, st, pass_id):
     for w, other, c in contacts:
         items.append((c, True, '%d:contact:%d' % (w, other), False))
 
+    viewport = st['vi']
+
     def compute(hld_tol, shift, only=None):
         hp = G.HiddenLineDrawingParameters()
         hp.AbsoluteTolerance = hld_tol
@@ -1032,7 +1035,7 @@ def hld_one(req, st, pass_id):
         hp.IncludeHiddenCurves = True               # off, the engine called a curve half hidden by a sphere wholly visible
         hp.IncludeTangentEdges = False
         hp.IncludeTangentSeams = False
-        hp.SetViewport(st['vi'])
+        hp.SetViewport(viewport)
         for g, mv, tag, cuts in (only or items):
             if cuts:
                 hp.AddGeometry(g, ident, tag, True)         # its cut face hides what lies behind it
@@ -1071,7 +1074,7 @@ def hld_one(req, st, pass_id):
             if off > 1e-9:
                 st['log'].append('hld %s: the engine\'s transform differs from the viewport\'s by %g' % (pass_id, off))
     else:
-        # the engine's space: x c / -z and depth c - c^2 / -z, c its depth unit (Rhino 8, measured: from the box round
+        # with an automatic target: x c / -z and depth c - c^2 / -z, c the depth unit (Rhino 8, measured: from the box round
         # the loose boxes of what it draws, about half its farthest depth). A lateral tolerance tol_h there is tol on
         # paper's scale at L when tol_h = tol c / L; scaling every moved curve about the camera by s = 1 - 2 BIAS tol_h
         # / c moves each of its points at least BIAS tol_h in the engine's depth. c is estimated from the boxes' corners
@@ -1089,7 +1092,7 @@ def hld_one(req, st, pass_id):
         sc_ = 1.0 - 2 * BIAS * hld_tol / cc
         ahead = unit_ahead(hld_tol, G.Transform.Scale(P['cam'], sc_))
         h = None
-        if ahead is not None and abs(ahead / cc - 1) > 0.05:
+        if ahead is not None and ahead > 0 and abs(ahead / cc - 1) > 0.05:
             hld_tol = tol * ahead / P['L']
             sc_ = 1.0 - 2 * BIAS * hld_tol / ahead
             h = compute(hld_tol, G.Transform.Scale(P['cam'], sc_))
@@ -1106,6 +1109,15 @@ def hld_one(req, st, pass_id):
                 if h is None:
                     break
                 c_eng = unit_of(h)
+                if c_eng <= 0:
+                    cc = P['L']
+                    st['log'].append('hld %s: nonpositive depth unit %.4g; using the target plane at %.4g' % (pass_id, c_eng, cc))
+                    viewport = Rhino.DocObjects.ViewportInfo(st['vi'])
+                    viewport.TargetPoint = P['cam'] + st['dir'] * cc
+                    # at an explicit target, hld depth varies by near * far times reciprocal camera distance
+                    sc_ = 1.0 / (1.0 + BIAS * tol * far / (viewport.FrustumNear * viewport.FrustumFar))
+                    h = compute(tol, G.Transform.Scale(P['cam'], sc_))
+                    break
                 if abs(c_eng / cc - 1) <= 0.05:
                     break
                 st['log'].append('hld %s: the engine\'s depth unit is %.4g, not %.4g; %s' % (
@@ -2804,6 +2816,26 @@ def dialog(doc, vp):
     scale.ValueChanged += refresh
     cut.SelectedIndexChanged += refresh
     grid.CellEdited += on_edit
+    if os.name == 'nt':
+        from System.Windows.Controls import DataGridEditAction, ItemsControl
+        from System.Windows.Input import InputManager, Keyboard, Key, Mouse, MouseDevice
+
+        def commit_popup_pick(sender, e):
+            # eto's wpf grid can commit on mouse-up or enter before the open combo selects its item
+            combo = e.EditingElement
+            if e.EditAction != DataGridEditAction.Commit or not combo.IsDropDownOpen:
+                return
+            if isinstance(InputManager.Current.MostRecentInputDevice, MouseDevice):
+                source = Mouse.DirectlyOver
+            elif Keyboard.IsKeyDown(Key.Return):
+                source = Keyboard.FocusedElement
+            else:
+                return
+            item = ItemsControl.ContainerFromElement(combo, source) if source is not None else None
+            if item is not None:
+                combo.SelectedItem = item.Content
+
+        grid.ControlObject.CellEditEnding += commit_popup_pick
     req_open.Click += on_open
     req_clear.Click += clear_req
     req_save.Click += on_save

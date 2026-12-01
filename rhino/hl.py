@@ -797,7 +797,7 @@ def long_path(folder, name):
     if n <= WIN_MAX:
         return None
     return ('The drawing\'s files would have paths of %d characters, past the 260 Windows takes. Choose a shorter '
-            'folder under Advanced, Save files in, or a shorter name.' % n)
+            'folder under Save files in, or a shorter name.' % n)
 
 
 RESERVED = {'con', 'prn', 'aux', 'nul'} | {'com%d' % i for i in range(1, 10)} | {'lpt%d' % i for i in range(1, 10)}
@@ -823,13 +823,13 @@ def folder_problem(folder, error, exists=os.path.exists, mac=sys.platform == 'da
     parts = os.path.abspath(folder).split(os.sep)
     if len(parts) > 2 and parts[1] == 'Volumes' and not exists(os.sep.join(parts[:3])):
         return ('The drive %s is not connected, so HL cannot save the drawing in %s. Connect it, or choose another '
-                'folder under Advanced, Save files in.' % (parts[2], folder))
+                'folder under Save files in.' % (parts[2], folder))
     # macOS refuses Rhino a folder it was not allowed (Documents, Desktop, Downloads, a drive) with EPERM; a folder's
     # own permissions give EACCES
     if mac and getattr(error, 'errno', None) == errno.EPERM:
         return ('macOS has not let Rhino save in %s. In System Settings, Privacy & Security, Files & Folders, turn '
-                'on that folder under Rhino 8, or choose another folder under Advanced, Save files in.' % folder)
+                'on that folder under Rhino 8, or choose another folder under Save files in.' % folder)
     why = ('it is not allowed to' if isinstance(error, PermissionError)
            else 'the system said: %s' % (getattr(error, 'strerror', None) or error))
-    return ('HL cannot save the drawing in %s (%s). Choose another folder under Advanced, Save files in.'
+    return ('HL cannot save the drawing in %s (%s). Choose another folder under Save files in.'
             % (folder, why))

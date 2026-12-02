@@ -1694,22 +1694,33 @@ def write_log(folder=None):
 
 
 def settings():
-    """the user's HL settings across models (HL_HOME/settings.json): drawing choices and the update check"""
+    """the user's HL settings across models (HL_HOME/settings.json): drawing choices, roles and the update check"""
     try:
-        return json.load(open(os.path.join(HL_HOME, 'settings.json'), encoding='utf-8'))
-    except (OSError, ValueError):
+        with open(os.path.join(HL_HOME, 'settings.json'), encoding='utf-8') as fh:
+            value = json.load(fh)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 def save_settings(**kw):
     s = dict(settings(), **kw)
+    temp = None
     try:
-        if not os.path.isdir(HL_HOME):
-            os.makedirs(HL_HOME)
-        with open(os.path.join(HL_HOME, 'settings.json'), 'w', encoding='utf-8') as fh:
+        os.makedirs(HL_HOME, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=HL_HOME, delete=False) as fh:
+            temp = fh.name
             json.dump(s, fh, indent=1)
+        os.replace(temp, os.path.join(HL_HOME, 'settings.json'))
+        temp = None
     except OSError:                                    # a setting not kept is no reason to stop a drawing
         pass
+    finally:
+        if temp is not None:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
 
 
 def kill_tree(p):
@@ -1996,6 +2007,53 @@ def drawable(doc, vp, selected):
     return out
 
 
+def holds_solid(o, cache, definitions, pending):
+    if not isinstance(o, Rhino.DocObjects.InstanceObject):
+        oid = o.Id
+        if oid not in cache:
+            cache[oid] = isinstance(o.Geometry, (G.Brep, G.Extrusion, G.SubD, G.Mesh, G.Surface))
+        return cache[oid]
+    idef = o.InstanceDefinition
+    if idef is None:
+        return False
+    did = idef.Id
+    if did in definitions:
+        return definitions[did]
+    definitions[did] = None   # an active definition has no answer yet
+    solid = False
+    for sub in idef.GetObjects():
+        found = holds_solid(sub, cache, definitions, pending)
+        if found:
+            solid = True
+            break
+        if found is None:
+            solid = None
+    if solid is None:
+        pending.add(did)
+    else:
+        definitions[did] = solid
+    return solid
+
+
+def solids_by_layer(hl, objs, res, stored, req):
+    if req:
+        return {}
+    paths = set(hl.solid_warning_paths(res, res, stored))
+    solids, cache, definitions = {}, {}, {}
+    pending = set()
+    for o, p in objs:
+        if p not in paths:
+            continue
+        if holds_solid(o, cache, definitions, pending):
+            solids[p] = solids.get(p, 0) + 1
+            for did in pending:
+                del definitions[did]
+        elif pending:
+            definitions.update(dict.fromkeys(pending, False))
+        pending.clear()
+    return solids
+
+
 def house_band(start):
     """a token layer id to its weight (a band name, or pt) in the tokens kit.py resolves from start: the house's under
     any overlay above it"""
@@ -2033,10 +2091,10 @@ def left_out(doc):
 
 
 def stored_roles(doc, hl):
-    """{full path: role} kept on the document's layers"""
+    """{full path: role} kept on the document's layers, less those Make2D copied onto its own"""
     out = {}
     for L in doc.Layers:
-        if not L.IsDeleted:
+        if not L.IsDeleted and not hl.copied_by_make2d(L.FullPath):
             v = L.GetUserString(hl.ROLE_KEY)
             if v:
                 out[L.FullPath] = v
@@ -2111,6 +2169,10 @@ def System_guid(s):
     return System.Guid(s)
 
 
+def label_text(text):
+    return text.replace('&', '&&')
+
+
 def dialog(doc, vp):
     """the HL dialog, Make2D's in kind: what to draw (the selection, or everything shown), the view, the scale and
     name, what a section cuts, each layer's role, and whether to add the drawing to the model; a request file for the
@@ -2118,6 +2180,7 @@ def dialog(doc, vp):
     import Eto.Forms as forms
     import Eto.Drawing as drawing
     hl = hl_module()
+    mine = hl.remembered_roles(settings().get('roles'))
     last = json.loads(doc.Strings.GetValue(SECTION, 'last') or '{}')
     if last.get('view') in ('request',) and not last.get('request'):
         last.pop('view')
@@ -2128,7 +2191,7 @@ def dialog(doc, vp):
 
     def label(text='', wrap=False, left=False, hint=False):
         x = forms.Label()
-        x.Text = text
+        x.Text = label_text(text)
         if wrap:
             x.Wrap = forms.WrapMode.Word
         if wrap or left:
@@ -2268,7 +2331,7 @@ def dialog(doc, vp):
             'on its own. The roles you set are saved on the layers, so the next HL opens with them.')
     grid_note = label(NOTE, True)
     grid_note.Width = 660
-    unknown = label('', True)                         # layers HL knew no name of, drawn as Building
+    unknown = label('', True)
     unknown.Width = 660
     unknown.TextColor = drawing.Colors.DarkOrange
 
@@ -2297,10 +2360,13 @@ def dialog(doc, vp):
             count[p] = count.get(p, 0) + 1
         order = {L.FullPath: L.SortIndex for L in doc.Layers if not L.IsDeleted}
         tops = sorted(set(p.split('::')[0] for p in count), key=lambda p: order.get(p, 0))
-        res = hl.resolve(list(count) + [t_ for t_ in tops if t_ not in count], dict(stored_roles(doc, hl), **st['chosen']))
+        stored = dict(stored_roles(doc, hl), **st['chosen'])
+        res = hl.resolve(list(count) + [t_ for t_ in tops if t_ not in count], stored, None if st['path'] else mine)
+        solids = solids_by_layer(hl, objs, res, stored, st['req'])
         st['res'], st['count'] = res, count
-        st['notice'] = hl.unknown_notice(res, list(count))
-        unknown.Text = st['notice'] or ''
+        st['roles'] = hl.drawing_roles(res, count, st['req'])
+        st['notice'] = None if st['req'] else hl.layer_notice(res, count, solids, stored)
+        unknown.Text = label_text(st['notice'] or '')
         paths = sorted(count, key=lambda p: (res[p][0] == hl.SKIP, order.get(p, 0)))   # those left out last
         if subs.Checked:
             st['rows'] = [forms.GridItem(p, str(count[p]), hl.LABEL[res[p][0]], hl.why(res[p][1])) for p in paths]
@@ -2309,27 +2375,34 @@ def dialog(doc, vp):
             rows.sort(key=lambda r: r[2] == hl.SKIP)
             st['rows'] = [forms.GridItem(t_, str(n), hl.LABEL[r], hl.why(h, d)) for t_, n, r, h, d in rows]
         grid.DataStore = st['rows']
-        r_ = roles()
+        r_ = st['roles']
         count_drawn([(o, p) for o, p in objs if r_.get(p) != hl.SKIP])
-
-    def roles():
-        """{layer path: role} of the layers holding what is drawn"""
-        return {p: st['res'][p][0] for p in st['count']}
 
     def on_edit(sender, e):
         it = e.Item
         if it is None:
             return
         key = {lab: k for k, lab, _, _ in hl.ROLES}
-        st['chosen'][str(it.Values[0])] = key.get(str(it.Values[2]), 'building')
-        fill_rows()
-        refresh()
+        path = str(it.Values[0])
+        st['chosen'].pop(path, None)
+        st['chosen'][path] = key.get(str(it.Values[2]), 'building')
+        if os.name == 'nt':
+            # the wpf edit event still uses the current rows
+            if not st.get('role_refresh'):
+                st['role_refresh'] = True
+                grid.ControlObject.Dispatcher.BeginInvoke(System.Action(refresh_role))
+        else:
+            on_what()
+
+    def refresh_role():
+        if st.pop('role_refresh', False) and grid.ControlObject.IsLoaded:
+            on_what()
 
     def fit_points(left_out=()):
         """the corners of what a frame fits round: the drawn objects of the subject's roles, or all drawn, curves
         only where nothing else is drawn"""
         crv = Rhino.DocObjects.ObjectType.Curve
-        ids = hl.fit_ids([(o.Id, p, o.ObjectType == crv) for o, p in st['objs']], roles(), left_out)
+        ids = hl.fit_ids([(o.Id, p, o.ObjectType == crv) for o, p in st['objs']], st['roles'], left_out)
         objs = {o.Id: o for o, _ in st['objs']}
         pts = []
         for i in ids:
@@ -2345,7 +2418,7 @@ def dialog(doc, vp):
         """the request the choices draw, or a reason it cannot be drawn"""
         st['left_out'] = set()
         if not st['req']:
-            r = roles()
+            r = st['roles']
             objs = [(o, p) for o, p in st['objs'] if r.get(p) != hl.SKIP]
             count_drawn(objs)
         key = keys()[view.SelectedIndex] if view.SelectedIndex >= 0 else 'viewport'
@@ -2401,7 +2474,7 @@ def dialog(doc, vp):
         req.pop('clip', None)
         if clip:
             req['clip'] = clip
-            gid = cut_ids()[cut.SelectedIndex] if cut.SelectedIndex >= 0 else None
+            gid = cut_id()
             if gid:
                 req = hl.with_cut(req, gid)
         return req
@@ -2413,15 +2486,13 @@ def dialog(doc, vp):
         if mode == 'house':
             return req
         if st['req']:
-            import fnmatch
             by = {}
             for L in doc.Layers:
-                g = next((g for g in req['groups'] if any(fnmatch.fnmatchcase(L.FullPath, p) for p in g['layers'])
-                          and not any(fnmatch.fnmatchcase(L.FullPath, p) for p in g.get('not_layers', []))), None)
+                g = hl.group_for_layer(L.FullPath, req['groups'])
                 if g and not L.IsDeleted:
                     by[L.FullPath] = g['id']
         else:
-            by = roles()
+            by = st['roles']
         widths = {L.FullPath: L.PlotWeight for L in doc.Layers if not L.IsDeleted}
         start = st['path'] or out_box.Text.strip() or out_default   # where kit.py will find the tokens from
         return hl.with_weights(req, mode, by, widths, house_band(start))
@@ -2429,8 +2500,13 @@ def dialog(doc, vp):
     def cut_ids():
         if st['req']:
             return [g['id'] for g in st['req']['groups']]
-        drawn_roles = set(roles().values())
+        drawn_roles = set(st['roles'].values())
         return [k for k, _, _, g in hl.ROLES if g is not None and k in drawn_roles]
+
+    def cut_id():
+        ids = st.get('cut_ids', ())
+        i = cut.SelectedIndex
+        return ids[i] if 0 <= i < len(ids) else None
 
     def saves():
         """the files ticked under Also save; a request file's drawing writes them all, in its own folder"""
@@ -2440,10 +2516,11 @@ def dialog(doc, vp):
 
     def say_dest(*_):
         nm = name.Text.strip() or 'NAME'
-        dest.Text = hl.destination(nm, bool(add.Checked), parent.Text.strip() or OUT_LAYER, folder_of(nm),
-                                   os.path.expanduser('~'), saves())
+        text = hl.destination(nm, bool(add.Checked), parent.Text.strip() or OUT_LAYER, folder_of(nm),
+                              os.path.expanduser('~'), saves())
         if st['oversize']:
-            dest.Text += ' ' + st['oversize']['say']
+            text += ' ' + st['oversize']['say']
+        dest.Text = label_text(text)
 
     def fit(win, width=None):
         screen = (win.Screen if win.Loaded else None) or getattr(Rhino.UI.RhinoEtoApp.MainWindow, 'Screen', None)
@@ -2468,6 +2545,8 @@ def dialog(doc, vp):
         say_dest()
 
     def refresh(*_):
+        if st.get('refilling') or st.get('filling_cut'):
+            return
         only_within.Enabled = st['req'] is None
         reach.Enabled = st['req'] is None and bool(only_within.Checked)
         mode = wkeys[weights.SelectedIndex]
@@ -2486,7 +2565,7 @@ def dialog(doc, vp):
         b = build()
         st['built'] = b
         if isinstance(b, str):
-            size.Text, cut_text.Text = b, ''
+            size.Text, cut_text.Text = label_text(b), ''
             cut.Enabled = False
             show_save()
             return
@@ -2510,16 +2589,21 @@ def dialog(doc, vp):
 
     def fill_cut():
         ids = cut_ids()
-        prev = cut.Items[cut.SelectedIndex].Text if cut.SelectedIndex >= 0 else last.get('cut')
-        cut.Items.Clear()
-        for i in ids:
-            cut.Items.Add(hl.LABEL.get(i, i) if not st['req'] else i)
-        if ids:
-            shown = [cut.Items[n].Text for n in range(len(ids))]
-            first = ([g['id'] for g in st['req']['groups'] if g.get('layer') == 'CUT'] +   # as the request has it
-                     [g['id'] for g in st['req']['groups'] if g.get('profile_layer')] if st['req'] else ['building'])
-            want = [x for x in [prev] + [shown[ids.index(i)] for i in first if i in ids] if x in shown]
-            cut.SelectedIndex = shown.index(want[0]) if want else 0
+        shown = [i if st['req'] else hl.LABEL[i] for i in ids]
+        prev = cut_id()
+        if 'cut_ids' not in st and last.get('cut') in shown:
+            prev = ids[shown.index(last['cut'])]
+        groups = st['req']['groups'] if st['req'] else []
+        first = [g['id'] for g in groups if g.get('layer') == 'CUT'] + [g['id'] for g in groups if g.get('profile_layer')]
+        st['filling_cut'] = True
+        try:
+            cut.Items.Clear()
+            for label_ in shown:
+                cut.Items.Add(label_)
+            st['cut_ids'] = ids
+            cut.SelectedIndex = hl.cut_index(ids, prev, first)
+        finally:
+            st['filling_cut'] = False
 
     def fill_views(prefer=None):
         st['views'] = view_list(doc, vp, st['req'])
@@ -2531,7 +2615,7 @@ def dialog(doc, vp):
         view.SelectedIndex = ks.index(k)
 
     def on_view(*_):
-        if view.SelectedIndex < 0:
+        if st.get('refilling') or view.SelectedIndex < 0:
             return
         k = keys()[view.SelectedIndex]
         names = last.get('names', {})
@@ -2562,38 +2646,46 @@ def dialog(doc, vp):
             if not req.get('groups'):
                 raise ValueError('it names no groups')
         except Exception as e:
-            msg.Text = 'Cannot read %s: %s' % (os.path.basename(path), e)
+            msg.Text = label_text('Cannot read %s: %s' % (os.path.basename(path), e))
             return False
-        st['req'], st['path'] = req, path
-        req_text.Text = path
-        depth.Checked = bool(req.get('depth_bands_share') or req.get('depth_bands_m'))   # as the file has them
-        merge.Checked = bool(req.get('simplify_doubles'))
-        hidden.Checked = bool(req.get('show_hidden'))
-        what.Enabled = grid.Enabled = subs.Enabled = out_box.Enabled = out_pick.Enabled = False
-        for _, b_ in save_boxes:
-            b_.Enabled = False
-        show_save()
-        grid_note.Text = "The request file's groups decide what is drawn and how; its layers' roles here are not used."
-        unknown.Text = ''
-        if req.get('scale'):
-            scale.Value = float(req['scale'])
-        fill_cut()
-        fill_views('request' if req.get('view') else None)
+        st['refilling'] = True
+        try:
+            st['req'], st['path'] = req, path
+            fill_rows()
+            req_text.Text = label_text(path)
+            depth.Checked = bool(req.get('depth_bands_share') or req.get('depth_bands_m'))
+            merge.Checked = bool(req.get('simplify_doubles'))
+            hidden.Checked = bool(req.get('show_hidden'))
+            what.Enabled = grid.Enabled = subs.Enabled = out_box.Enabled = out_pick.Enabled = False
+            for _, b_ in save_boxes:
+                b_.Enabled = False
+            grid_note.Text = "The request file's groups decide what is drawn and how; its layers' roles here are not used."
+            if req.get('scale'):
+                scale.Value = float(req['scale'])
+            fill_cut()
+            fill_views('request' if req.get('view') else None)
+        finally:
+            st['refilling'] = False
+        on_view()
         return True
 
     def clear_req(*_):
-        st['req'] = st['path'] = None
-        req_text.Text = 'No request file: the layers decide.'
-        depth.Checked, merge.Checked = last.get('depth', True), bool(last.get('merge'))
-        hidden.Checked = bool(last.get('hidden'))
-        what.Enabled = grid.Enabled = subs.Enabled = out_box.Enabled = out_pick.Enabled = True
-        for _, b_ in save_boxes:
-            b_.Enabled = True
-        show_save()
-        grid_note.Text = NOTE
-        unknown.Text = st.get('notice') or ''
-        fill_views()
-        fill_cut()
+        st['refilling'] = True
+        try:
+            st['req'] = st['path'] = None
+            fill_rows()
+            req_text.Text = 'No request file: the layers decide.'
+            depth.Checked, merge.Checked = last.get('depth', True), bool(last.get('merge'))
+            hidden.Checked = bool(last.get('hidden'))
+            what.Enabled = grid.Enabled = subs.Enabled = out_box.Enabled = out_pick.Enabled = True
+            for _, b_ in save_boxes:
+                b_.Enabled = True
+            grid_note.Text = NOTE
+            fill_views()
+            fill_cut()
+        finally:
+            st['refilling'] = False
+        on_view()
 
     def on_open(*_):
         od = forms.OpenFileDialog()
@@ -2606,7 +2698,7 @@ def dialog(doc, vp):
         import System
         b = build()
         if isinstance(b, str):
-            msg.Text = b
+            msg.Text = label_text(b)
             return
         sd = forms.SaveFileDialog()
         sd.Title = 'Save the request'
@@ -2619,7 +2711,7 @@ def dialog(doc, vp):
         path = sd.FileName if sd.FileName.endswith('.json') else sd.FileName + '.json'
         with open(path, 'w') as fh:
             json.dump(dict(b, out='hidden-lines'), fh, indent=1)
-        msg.Text = 'Saved %s' % path
+        msg.Text = label_text('Saved %s' % path)
 
     def on_forget(*_):
         """the roles HL kept on the layers and the dialog's last choices taken out of the model, once confirmed; the
@@ -2640,25 +2732,25 @@ def dialog(doc, vp):
             doc.Strings.Delete(SECTION, e)
         last.clear()                                   # so a Draw from this dialog keeps only its own choices
         st['chosen'] = {}
-        fill_rows()
-        refresh()
-        msg.Text = r[1]
+        on_what()
+        msg.Text = label_text(r[1])
 
     def on_draw(*_):
         bad = hl.name_problem(name.Text.strip())
         if bad:
-            msg.Text = bad
+            msg.Text = label_text(bad)
             return
         if not re.match(r'^[^:]+(::[^:]+)*$', parent.Text.strip()):
             msg.Text = 'The layer to add it under is a layer path, its levels joined by ::.'
             return
+        refresh_role()
         refresh()
         if isinstance(st['built'], str):
-            msg.Text = st['built']
+            msg.Text = label_text(st['built'])
             return
         fr = st['built']['frame']
         if hl.frame_problem(fr['w_pt'], fr['h_pt']):            # one stray object far off makes a sheet of kilometres
-            r = roles() if st['req'] is None else {}
+            r = st['roles'] if st['req'] is None else {}
             boxes = [(o.Id, o.Geometry.GetBoundingBox(True).Center) for o, p in st['objs']
                      if o.Id not in st['left_out'] and r.get(p) != hl.SKIP]
             far = hl.far_ones([(i, (c.X, c.Y, c.Z)) for i, c in boxes])
@@ -2667,11 +2759,11 @@ def dialog(doc, vp):
                 doc.Objects.Select(i, True)
             doc.Views.Redraw()
             if far or st['oversize'] is None:
-                msg.Text = hl.frame_problem(fr['w_pt'], fr['h_pt'], len(far), st['built'].get('scale'))
+                msg.Text = label_text(hl.frame_problem(fr['w_pt'], fr['h_pt'], len(far), st['built'].get('scale')))
                 return
             st['built'] = build(st['oversize']['working'])
             if isinstance(st['built'], str):
-                msg.Text = st['built']
+                msg.Text = label_text(st['built'])
                 return
         if not (add.Checked or saves() or check.Checked):
             msg.Text = 'Tick Add the drawing to this model, or a file under Also save: as it is, Draw makes nothing.'
@@ -2679,7 +2771,7 @@ def dialog(doc, vp):
         folder = folder_of(name.Text.strip())
         too_long = hl.long_path(folder, name.Text.strip()) if os.name == 'nt' and saves() else None
         if too_long:
-            msg.Text = too_long
+            msg.Text = label_text(too_long)
             return
         try:                                           # a drive that is not mounted, or a folder not to write in
             if saves() and not os.path.isdir(folder):
@@ -2689,7 +2781,7 @@ def dialog(doc, vp):
                 open(probe, 'w').close()
                 os.remove(probe)
         except OSError as e:
-            msg.Text = hl.folder_problem(folder, e)
+            msg.Text = label_text(hl.folder_problem(folder, e))
             return
         if not st['req'] and what.SelectedIndex == 1 and st['n'] > hl.BIG:
             ask = 'Nothing is selected: draw everything shown, %s? A drawing this size can take many minutes.' % (
@@ -2698,6 +2790,9 @@ def dialog(doc, vp):
                 st['asked'] = ask
             elif forms.MessageBox.Show(dlg, ask, 'HL', forms.MessageBoxButtons.YesNo) != forms.DialogResult.Yes:
                 return
+        if os.name == 'nt':
+            # rhino retains escape from a cancelled role popup
+            sc.escape_test(False, reset=True)
         close(True)
 
     def footer():
@@ -2817,12 +2912,51 @@ def dialog(doc, vp):
     cut.SelectedIndexChanged += refresh
     grid.CellEdited += on_edit
     if os.name == 'nt':
-        from System.Windows.Controls import DataGridEditAction, ItemsControl
+        from System.Windows.Controls import DataGridEditAction, DataGridEditingUnit, ItemsControl
         from System.Windows.Input import InputManager, Keyboard, Key, Mouse, MouseDevice
 
+        native_grid = grid.ControlObject
+        editor = None
+        opened_at = -1
+
+        def role_popup_opened(combo, e):
+            nonlocal opened_at
+            opened_at = combo.SelectedIndex
+            dlg.AbortButton = None
+
+        def role_popup_mouse_up(combo, e):
+            nonlocal opened_at
+            source = Mouse.DirectlyOver
+            if combo.IsDropDownOpen and source is not None and ItemsControl.ContainerFromElement(combo, source) is not None:
+                opened_at = -1
+
+        def role_popup_closed(combo, e):
+            dlg.AbortButton = cancel
+            if combo.SelectedIndex == opened_at:
+                return
+
+            def commit():
+                if combo == editor and not combo.IsDropDownOpen:
+                    native_grid.CommitEdit(DataGridEditingUnit.Row, True)
+
+            native_grid.Dispatcher.BeginInvoke(System.Action(commit))
+
+        def watch_role_popup(sender, e):
+            nonlocal editor
+            editor = e.EditingElement
+            editor.DropDownOpened += role_popup_opened
+            editor.DropDownClosed += role_popup_closed
+            editor.PreviewMouseLeftButtonUp += role_popup_mouse_up
+
         def commit_popup_pick(sender, e):
+            nonlocal editor
             # eto's wpf grid can commit on mouse-up or enter before the open combo selects its item
             combo = e.EditingElement
+            combo.DropDownOpened -= role_popup_opened
+            combo.DropDownClosed -= role_popup_closed
+            combo.PreviewMouseLeftButtonUp -= role_popup_mouse_up
+            dlg.AbortButton = cancel
+            editor = None
             if e.EditAction != DataGridEditAction.Commit or not combo.IsDropDownOpen:
                 return
             if isinstance(InputManager.Current.MostRecentInputDevice, MouseDevice):
@@ -2835,7 +2969,8 @@ def dialog(doc, vp):
             if item is not None:
                 combo.SelectedItem = item.Content
 
-        grid.ControlObject.CellEditEnding += commit_popup_pick
+        native_grid.PreparingCellForEdit += watch_role_popup
+        native_grid.CellEditEnding += commit_popup_pick
     req_open.Click += on_open
     req_clear.Click += clear_req
     req_save.Click += on_save
@@ -2955,8 +3090,10 @@ def dialog(doc, vp):
                  hidden=last.get('hidden', False) if st['path'] else bool(hidden.Checked),
                  save=[k for k, b_ in save_boxes if b_.Checked])
         doc.Strings.SetString(SECTION, 'last', json.dumps(o))
-        save_settings(weights=o['weights'], save=o['save'], layer_tree=o['layer_tree'], colours=o['colours'],
-                      only_within=o['only_within'], reach=o['reach'])
+        prefs = {k: o[k] for k in ('weights', 'save', 'layer_tree', 'colours', 'only_within', 'reach')}
+        if not st['path'] and st['chosen']:
+            prefs['roles'] = hl.remember(settings().get('roles'), st['chosen'])
+        save_settings(**prefs)
         folder = folder_of(nm)
         if not st['path']:
             store_roles(doc, hl, st['chosen'])
@@ -3180,7 +3317,7 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
     f.Resizable = True
     f.Owner = Rhino.UI.RhinoEtoApp.MainWindow
     text = forms.Label()
-    text.Text = summary
+    text.Text = label_text(summary)
     text.Wrap = forms.WrapMode.Word
     text.TextAlignment = forms.TextAlignment.Left
     text.Width = 640
@@ -3246,9 +3383,9 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
         else:
             pick([i for r in sel for i in r['ids']])
         r = sel[0]
-        detail.Text = '%s\n%s\n\nAs reported: %s' % (
+        detail.Text = label_text('%s\n%s\n\nAs reported: %s' % (
             r['say'], ('What to do: ' + r['fix']) if r['fix'] else '',
-            '; '.join(r['issues'][:2]) + (' ...' if len(r['issues']) > 2 else ''))
+            '; '.join(r['issues'][:2]) + (' ...' if len(r['issues']) > 2 else '')))
 
     grid.SelectionChanged += on_select
     every, show, close, see = forms.Button(), forms.Button(), forms.Button(), forms.Button()
@@ -3369,8 +3506,8 @@ def drawn(doc, o, folder):
         say(o['oversize']['say'])
     say('Model: %s, in %s; %d objects drawn' % (doc.Path or 'not saved', doc.ModelUnitSystem,
                                                  len(req.get('objects') or [])))
-    if o.get('notice'):
-        say('HL: ' + o['notice'])
+    for notice in (o.get('notice') or '').splitlines():
+        say('HL: ' + notice)
     lock = None
     try:
         for d in (folder, keep):

@@ -3456,12 +3456,70 @@ hl_cases_ = {'Walls Combined': 'building', 'Elevator Shaft': 'building', 'Floorp
              'GROUND::paving::lots and yards': 'ground', 'Lot Lines': 'lines', 'scheme::ground floor': 'building'}
 hl_miss_ = {p_: hlc_.guess(p_) for p_, r_ in hl_cases_.items() if hlc_.guess(p_) != r_}
 ok(not hl_miss_, f'hl: roles guessed from the layer names of representative requests, none missed {hl_miss_}')
+hl_added_ = {
+    'ground': ('Hardscape', 'Sidewalks', 'Wet Meadow', 'Garden Beds', 'Plant Bed'),
+    'context': ('Streetlights', 'Fire Hydrant', 'Site Roofs', 'Outside Buildings'),
+    'furniture': ('Benches', 'Shelves', 'Floor Lamps', 'Built-ins', 'Base Cabinets'),
+    'detail': ('Switches', 'Floor Skylights', 'Pipes', 'Baseboards'),
+    'building': ('Ceilings', 'Balconies', 'Posts', '4-bed Flats', 'Base Building'),
+}
+hl_miss_ = {p_: hlc_.guess(p_) for r_, names_ in hl_added_.items() for p_ in names_ if hlc_.guess(p_) != r_}
+ok(not hl_miss_, f'hl: added words and phrases name their roles: {hl_miss_}')
+hl_whole_skip_ = ('Human', 'Humans', '3D Human', '3D Humans', 'Deleted', 'Delete', 'Cutter', 'Cutters',
+                  'Image', 'Images', 'Site Image', 'Site Images', 'Base Image', 'Scale Bar', 'Scale Bars',
+                  'View Cone', 'View Cones', 'Render Light', 'Render Lights', 'Adiabatic Surface',
+                  'Adiabatic Surfaces', 'Illuminance')
+ok(all(hlc_.guess(p_) == hlc_.guess(f'Root::{p_}::Walls') == hlc_.SKIP for p_ in hl_whole_skip_)
+   and hlc_.solid_notice(hlc_.resolve(hl_whole_skip_, {}), dict.fromkeys(hl_whole_skip_, 1)) is None,
+   'hl: new leave-out names match a whole path component and do not warn about solids')
+hl_compounds_ = {
+    'Do Not Delete::Walls': ('building', 'name'), 'Human Resources::Walls': ('building', 'name'),
+    'Air Walls': ('building', 'name'), 'Operable Air Walls': ('building', 'name'),
+    'Fresh-Air-Wall Louvres': ('detail', 'name'), 'Stair Wall': ('building', 'name'),
+    'Scale Barn': ('building', 'default'), 'Upscale Bar': ('building', 'default'), 'Image Wall': ('building', 'name'),
+    'Precutting Plane': ('building', 'default'), 'Cutting Planet': ('building', 'default'),
+}
+ok(hlc_.resolve(hl_compounds_, {}) == hl_compounds_,
+   'hl: whole names and leave-out phrases do not match inside another name or word, respectively')
+hl_omitted_ = ('Demolished', 'Temporary', 'Picture', 'Entourage', 'Graph', 'Metal Deck', 'Garden Suite', 'Path',
+               'Hill', 'Slope', 'Lounge')
+ok(all(hlc_.guess(p_) is None for p_ in hl_omitted_) and hlc_.guess('Picture Window') == 'detail'
+   and hlc_.guess('Roof Slope') == hlc_.guess('Base Slab') == 'building' and hlc_.guess('Existing') == 'context',
+   'hl: omitted words do not change guesses from other words in the name')
+ok(hlc_.guess('Planes') is None and hlc_.guess('Panels') == 'detail' and hlc_.guess('Bushes') == 'trees'
+   and all(hlc_.guess(p_) == 'skip' for p_ in ('Cutting Planes', 'Clipping Planes', 'Section Planes')),
+   'hl: es follows s, x, z, ch or sh; cutting, clipping and section planes are left out')
+ok(all(hlc_.guess(p_) == 'ground' for p_ in ('Base', 'Site Base', 'Model Bases', 'Terrain Base', 'base/ground'))
+   and all(hlc_.guess(p_) is None for p_ in ('Base Plate', 'Bases')),
+   'hl: base names ground by itself or in a ground phrase')
+ok([hlc_.words_of(p_) for p_ in ('03CONTEXT', '01BUILDINGS', '2D', '3D', '1A', '1 Bed')]
+   == ['03 context', '01 buildings', '2d', '3d', '1a', '1 bed']
+   and hlc_.guess('03CONTEXT') == 'context' and hlc_.guess('01BUILDINGS') == 'building',
+   'hl: two or more leading digits are split from letters')
+hl_ctx_ = {
+    'CONTEXT::BUILDINGS': ('context', 'parent'), 'Neighbours::Doors': ('context', 'parent'),
+    '03CONTEXT::Group::Chairs': ('context', 'parent'), 'City Hall::Walls': ('building', 'name'),
+    'City Hall': ('context', 'name'), 'Adjacent::Walls': ('context', 'parent'),
+    'Context::Site Base': ('ground', 'name'), 'Context::Trees': ('trees', 'name'), 'Context::Grid': ('lines', 'name'),
+    'Context::Plans': ('skip', 'name'), 'Existing::Walls': ('building', 'name'),
+    'Site Massing::Walls': ('building', 'name'), 'Street::Walls': ('building', 'name'),
+}
+ok(json.dumps(hlc_.resolve(hl_ctx_, {})).encode() == json.dumps(hl_ctx_).encode()
+   and all(hlc_.guess(p_) == r_ for p_, (r_, h_) in hl_ctx_.items()),
+   'hl: named context parents take subject sublayers, while explicit non-subject names count')
+ok(hlc_.resolve(['Context::Group::Walls', 'Context::Mask'], {'Context::Group': 'building', 'Context::Mask': 'hides'})
+   == {'Context::Group::Walls': ('building', 'name'), 'Context::Mask': ('hides', 'set')},
+   'hl: a stored role on a sublayer or a nearer parent wins over a named context ancestor')
+ok(hlc_.resolve(['Root::Context::Walls', 'Mask::Context::Walls'], {'Root': 'building', 'Mask': 'hides'})
+   == {'Root::Context::Walls': ('context', 'parent'), 'Mask::Context::Walls': ('hides', 'parent')},
+   'hl: only a stored subject role lets a context name below it take named subject sublayers')
 hl_res_ = hlc_.resolve(['Railing', 'Old::Walls', 'PROJECT::Utility', 'Up Faces', 'Roofs::Roof Tiles', 'Plans::Walls',
                         'Plans::Anno'], {'Railing': 'furniture', 'Old': 'skip', 'PROJECT': 'context', 'Roofs': 'building',
                                          'Plans': 'building'})
-ok(hl_res_ == {'Railing': ('furniture', 'set'), 'Old::Walls': ('skip', 'parent'), 'PROJECT::Utility': ('context', 'parent'),
-               'Up Faces': ('building', 'default'), 'Roofs::Roof Tiles': ('texture', 'name'),
-               'Plans::Walls': ('building', 'name'), 'Plans::Anno': ('skip', 'name')},
+ok(json.dumps(hl_res_).encode() == json.dumps({
+    'Railing': ('furniture', 'set'), 'Old::Walls': ('skip', 'parent'), 'PROJECT::Utility': ('context', 'parent'),
+    'Up Faces': ('building', 'default'), 'Roofs::Roof Tiles': ('texture', 'name'),
+    'Plans::Walls': ('building', 'name'), 'Plans::Anno': ('skip', 'name')}).encode(),
    f'hl: a role kept on a layer wins, a parent\'s Leave out covers its sublayers, a sublayer\'s own name beats its '
    f'parent\'s kept role, a parent given a role stops its own name leaving its sublayers out, and a layer nothing '
    f'names draws as building: {hl_res_}')
@@ -3471,15 +3529,188 @@ hl_sub_ = hlc_.resolve(['EXISTING::lod2::walls', 'EXISTING::lod2::garage doors',
                         'Facade::Walls'],
                        {'EXISTING': 'context', 'GROUND': 'ground', 'Mask': 'hides', 'EXISTING::House A': 'building',
                         'Facade': 'detail'})
-ok(hl_sub_ == {'EXISTING::lod2::walls': ('context', 'parent'), 'EXISTING::lod2::garage doors': ('context', 'parent'),
-               'GROUND::garden-bed': ('ground', 'parent'), 'GROUND::woodland-floor': ('ground', 'parent'),
-               'GROUND::Brick Paving': ('ground', 'parent'), 'GROUND::property lines': ('lines', 'name'),
-               'GROUND::planting::trees': ('trees', 'name'), 'GROUND::Scale Figures': ('skip', 'name'),
-               'Mask::Walls': ('hides', 'parent'), 'EXISTING::House A::Walls': ('building', 'name'),
-               'Facade::Walls': ('building', 'name')},
+ok(json.dumps(hl_sub_).encode() == json.dumps({
+    'EXISTING::lod2::walls': ('context', 'parent'), 'EXISTING::lod2::garage doors': ('context', 'parent'),
+    'GROUND::garden-bed': ('ground', 'name'), 'GROUND::woodland-floor': ('ground', 'parent'),
+    'GROUND::Brick Paving': ('ground', 'name'), 'GROUND::property lines': ('lines', 'name'),
+    'GROUND::planting::trees': ('trees', 'name'), 'GROUND::Scale Figures': ('skip', 'name'),
+    'Mask::Walls': ('hides', 'parent'), 'EXISTING::House A::Walls': ('building', 'name'),
+    'Facade::Walls': ('building', 'name')}).encode(),
    f'hl: under a layer set to a role outside the building, a sublayer\'s name does not make it building, detail, '
    f'furniture or texture but can make it another role outside the building or leave it out, and under a nearer '
    f'layer set to building, or a layer set to detail, its sublayers\' names count again: {hl_sub_}')
+
+
+def make2d_layer_tests(hl):
+    paths = ['View', 'View::Visible::Curves', 'View::Visible::Curves::Walls', 'A::B::Hidden::Tangents::Trees::Oaks',
+             'View::Visible::ClippingPlaneIntersections::Site', 'Visible::SceneSilhouetteCurves::Grubbly']
+    res = hl.resolve(paths, {}, {'walls': 'detail', 'grubbly': 'furniture', 'curves': 'building'})
+    ok(res.pop('View') == ('building', 'default') and set(res.values()) == {('skip', 'name')},
+       'hl: what Make2D drew is left out under any name, remembered roles or not')
+    drawn = {'Visible::Walls': ('building', 'name'), 'Curves::Walls': ('building', 'name'),
+             'Visible::Geometry::Walls': ('building', 'name'), 'Visible::Panels::Curves::Walls': ('building', 'name')}
+    ok(hl.resolve(drawn, {}) == drawn, 'hl: Visible or Curves alone leaves nothing out')
+    for at in ('View', 'View::Visible', 'View::Visible::Curves'):
+        ok(hl.resolve(['View::Visible::Curves::Walls'], {at: 'context'}) ==
+           {'View::Visible::Curves::Walls': ('context', 'parent')},
+           f'hl: a role set on {at} draws what Make2D drew under it')
+    ok(hl.resolve(['View::Visible::Curves::Walls'], {'View::Visible::Curves::Walls': 'detail'}) ==
+       {'View::Visible::Curves::Walls': ('detail', 'set')}, 'hl: a role picked for a Make2D layer in the dialog counts')
+    ok([p for p in paths if hl.copied_by_make2d(p)] == paths[2:],
+       'hl: the layers Make2D copied from the model are those below its own')
+    ok('View::Visible::Curves::Walls is left out by its name but holds 2 solids' in
+       (hl.solid_notice(res, {'View::Visible::Curves::Walls': 2}) or ''),
+       'hl: solids on a layer named as Make2D names its own are listed')
+
+
+def remembered_role_tests(hl):
+    mine = hl.remember({}, {'Source::UpFaces': 'building', 'Source::Walls': 'detail', 'Source::Ground Floor Plans': 'building',
+                            'Source::Trees': 'trees', 'Source::Canopies': 'texture', 'Up Plan::Orchard': 'ground'})
+    ok(mine == {'up faces': 'building', 'walls': 'detail', 'ground floor plans': 'building',
+                'trees': 'trees', 'canopies': 'texture', 'orchard': 'ground'},
+       'hl: picks remember the normalised own name without its parent path')
+    expected = {'Project::UP-FACES': ('building', 'yours'), 'Walls': ('detail', 'yours'),
+                'Ground Floor Plans': ('building', 'yours'), 'Trees': ('trees', 'name'),
+                'Orchard::Canopies::Misc': ('texture', 'parent'), 'Orchard::Walls': ('detail', 'yours'),
+                'Canopies::Doors': ('detail', 'name'), 'Canopies::Notes': ('skip', 'name'),
+                'Context::Canopies': ('context', 'parent'), 'Neighbours::Canopies::Misc': ('context', 'parent')}
+    ok(hl.resolve(expected, {}, mine) == expected,
+       'hl: remembered choices replace own name guesses, pass to unnamed descendants and respect named context')
+    guarded = {'Make2D::Walls': ('skip', 'name'), 'Ground Floor Plans::Canopies': ('skip', 'name'),
+               'Out::Walls': ('skip', 'parent'), 'Mask::Walls': ('hides', 'parent'),
+               'Plans::Model::Walls': ('detail', 'yours'), 'Plans::Model::Annotations::Walls': ('skip', 'name'),
+               'Make2D::Canopies': ('furniture', 'set')}
+    stored = {'Out': 'skip', 'Mask': 'hides', 'Plans::Model': 'building', 'Make2D::Canopies': 'furniture'}
+    ok(hl.resolve(guarded, stored, mine) == guarded,
+       'hl: Make2D::Walls stays left out; stored roles and the nearest stored ancestor keep their precedence')
+    ok(hl.resolve(['Mask::Trees'], {'Mask': 'hides'}, {'trees': 'detail'}) == {'Mask::Trees': ('trees', 'name')},
+       'hl: a remembered subject role under a stored mask does not override a usable own-name guess')
+    ok(hl.resolve(['Context::Walls'], {}, {'context': 'ground'}) == {'Context::Walls': ('building', 'name')},
+       'hl: a parent remembered as another role does not take a named subject by its context word')
+    ok(hl.resolve(['Canopies', 'Walls'], {}, {'canopies': [], 'walls': 'retired'})
+       == {'Canopies': ('building', 'default'), 'Walls': ('building', 'name')},
+       'hl: unknown remembered roles are ignored')
+    paths = {'Up Faces': 1, 'Make2D::Walls': 4}
+    res = hl.resolve(paths, {}, mine)
+    row = hl.top_rows(['Up Faces'], res, paths)[0]
+    ok(hl.why(row[3]) == 'set by you in another model' and hl.unknown_notice(res, paths) is None
+       and hl.solid_notice(res, paths) == hl.solid_notice(hl.resolve(paths, {}), paths),
+       'hl: a remembered role is shown in Why, omitted from the unknown count and leaves the solids notice alone')
+
+    names = ('default', 'layer', 'new layer', 'untitled', 'object', 'objects', 'group', 'block', 'brep', 'mesh',
+             'surface', 'curve', 'misc', 'temp', 'test')
+    generic = [name.upper() + suffix for name in names for suffix in ('', '01', ' 01')]
+    ok(hl.remember({}, dict.fromkeys([*generic, '123-456', '!!!', 'A', 'Å', 'É', 'ß'], 'ground')) == {}
+       and hl.memory_key('Mesh-Facade 02') == 'mesh facade 02' and hl.memory_key('B-2') == 'b 2',
+       'hl: generic names with or without digits, numbers, and single letters do not get remembered')
+    ok(hl.memory_key('\u5899') == '\u5899' and hl.memory_key('T\u01b0\u1eddng') == hl.memory_key('Tu\u031bo\u031b\u0300ng')
+       == 't\u01b0\u1eddng' and hl.resolve(['\u5899'], {}, hl.remember({}, {'\u5899': 'detail'})) == {'\u5899': ('detail', 'yours')},
+       'hl: a layer name in any script is remembered, composed or decomposed alike')
+    ok(hl.remembered_roles(hl.remember({}, {'कल': 'ground', 'कला': 'detail'})) == {'कल': 'ground', 'कला': 'detail'},
+       'hl: a combining vowel distinguishes remembered names')
+    ok(hl.remember(mine, {'Other::WALLS': 'skip', 'Orchard': 'hides'})
+       == {k: r for k, r in mine.items() if k not in ('walls', 'orchard')} and len(mine) == 6,
+       'hl: Leave out and Hides forget the old choices without changing the input')
+    ok(hl.remember({}, {'First::Walls': 'detail', 'Second::Walls': 'texture'}) == {'walls': 'texture'},
+       'hl: the last pick wins for the same own name on two paths')
+
+    export = load_hidden_lines()
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory(prefix='hl-roles-') as tmp:
+        export.HL_HOME = tmp
+        settings_file = Path(tmp) / 'settings.json'
+        ok(export.settings() == {}, 'hl: missing settings read as empty')
+        for content in ('null', '[1]', '{', '{}', '{"roles":[]}', '{"roles":{"walls":[]}}'):
+            settings_file.write_text(content, encoding='utf-8')
+            ok(hl.remembered_roles(export.settings().get('roles')) == {},
+               f'hl: missing or malformed roles read as empty: {content}')
+        settings_file.unlink()
+        settings_file.mkdir()
+        ok(export.settings() == {}, 'hl: unreadable settings read as empty')
+        settings_file.rmdir()
+        settings_file.write_text('{"roles":' + '[' * 10000 + '0' + ']' * 10000 + '}', encoding='utf-8')
+        ok(export.settings() == {}, 'hl: excessively nested settings read as empty')
+        many = {f'canopy {i}': 'texture' for i in range(500)}
+        export.save_settings(roles=many, update_check=False)
+        kept = hl.remember(export.settings()['roles'], {'Floor::Canopy 0': 'detail', 'New Canopy': 'building'})
+        export.save_settings(roles=kept)
+        saved = export.settings()
+        ok(list(saved['roles']) == [*list(many)[2:], 'canopy 0', 'new canopy']
+           and saved['roles']['canopy 0'] == 'detail' and not saved['update_check'],
+           'hl: the 500-name cap evicts the oldest pick after a re-pick, in JSON order, preserving other settings')
+
+        def refused_replace(src, dst):
+            ok(Path(src).parent == settings_file.parent and Path(dst) == settings_file
+               and json.loads(Path(src).read_text(encoding='utf-8')) == dict(saved, update_check=True)
+               and export.settings() == saved, 'hl: the complete new settings are beside the untouched old file')
+            raise OSError('replace refused')
+
+        with patch.object(os, 'replace', side_effect=refused_replace) as replace:
+            export.save_settings(update_check=True)
+        ok(replace.call_count == 1 and export.settings() == saved and list(settings_file.parent.iterdir()) == [settings_file],
+           'hl: a failed settings replacement leaves the old file and removes the temporary file')
+
+
+make2d_layer_tests(hlc_)
+remembered_role_tests(hlc_)
+ok(export_cache.label_text('A & B && C') == 'A && B &&&& C'
+   and export_cache.label_text('ordinary text') == 'ordinary text',
+   'hl: labels escape each literal ampersand')
+hl_request_layers_ = ['Plans::Walls', 'Plans::Omit', 'Context::Trees', 'Reference', 'Notes']
+hl_request_ = {'groups': [{'layers': ['Plans::*', 'Notes'], 'not_layers': ['*::Omit']}]}
+hl_local_ = hlc_.resolve(hl_request_layers_, {}, {'notes': 'detail'})
+hl_loaded_ = hlc_.resolve(hl_request_layers_, {})
+hl_load_roles_ = hlc_.drawing_roles(hl_loaded_, hl_request_layers_, hl_request_)
+ok(hl_load_roles_ == dict(zip(hl_request_layers_, ['building', 'skip', 'trees', 'skip', 'building']))
+   and hlc_.fit_ids([(p_, p_, False) for p_ in hl_request_layers_], hl_load_roles_) == ['Plans::Walls', 'Notes']
+   and hlc_.drawing_roles(hl_local_, hl_request_layers_, None)
+   == dict(zip(hl_request_layers_, ['skip', 'skip', 'trees', 'skip', 'detail'])),
+   'hl: a request includes named skip layers in the count and fit; the model uses its own roles again without it')
+ok(hlc_.cut_index(['building', 'trees'], 'trees') == 1
+   and hlc_.cut_index(['detail', 'building', 'trees'], 'trees') == 2
+   and hlc_.cut_index(['building'], 'trees') == 0 and hlc_.cut_index([], 'trees') == -1,
+   'hl: cut selection follows the role id across shifts, falls back to the first role or clears')
+
+
+def solid_scan_tests(hl):
+    from unittest.mock import Mock
+    export = load_hidden_lines()
+    export.Rhino.DocObjects = types.SimpleNamespace(InstanceObject=type('InstanceObject', (types.SimpleNamespace,), {}))
+    for name in ('Brep', 'Extrusion', 'SubD', 'Mesh', 'Surface'):
+        setattr(export.G, name, type(name, (), {}))
+    mesh = types.SimpleNamespace(Id='mesh', Geometry=export.G.Mesh())
+    definition = types.SimpleNamespace(Id='a', GetObjects=Mock())
+    nested = types.SimpleNamespace(Id='b', GetObjects=Mock())
+    instance = export.Rhino.DocObjects.InstanceObject
+    a, b = instance(Id='1', InstanceDefinition=definition), instance(Id='2', InstanceDefinition=nested)
+    another_a = instance(Id='3', InstanceDefinition=definition)
+    definition.GetObjects.return_value = [b]
+    nested.GetObjects.return_value = [mesh]
+    objs = [(a, 'Plans'), (another_a, 'Plans'), (mesh, 'Plans'), (b, 'Reference'), (a, 'Notes')]
+    paths = {p for _, p in objs}
+    stored = {'Notes': 'skip'}
+    res = hl.resolve(paths, stored)
+    ok(export.solids_by_layer(hl, objs, res, stored, {'groups': [{}]}) == {}
+       and not definition.GetObjects.called and not nested.GetObjects.called,
+       'hl: a request never scans for skipped solids')
+    ok(export.solids_by_layer(hl, objs[3:], res, stored, None) == {}
+       and not definition.GetObjects.called and not nested.GetObjects.called,
+       'hl: neither a quiet name nor a stored skip scans its block definitions')
+    ok(export.solids_by_layer(hl, objs, res, stored, None) == {'Plans': 3}
+       and definition.GetObjects.call_count == nested.GetObjects.call_count == 1,
+       'hl: direct and nested meshes count as solids, and placements share a definition scan')
+    definition.GetObjects.reset_mock()
+    nested.GetObjects.reset_mock()
+    nested.GetObjects.return_value = [a]
+    ok(export.solids_by_layer(hl, [(a, 'Plans'), (b, 'Plans'), (another_a, 'Plans')], res, stored, None) == {}
+       and definition.GetObjects.call_count == nested.GetObjects.call_count == 1,
+       'hl: a cycle without solids ends and its definitions are scanned once')
+    definition.GetObjects.return_value = [b, mesh]
+    ok(export.solids_by_layer(hl, [(a, 'Plans'), (b, 'Plans')], res, stored, None) == {'Plans': 2},
+       'hl: a cycle does not cache a false result for definitions that lead to a solid')
+
+
+solid_scan_tests(hlc_)
 hl_odd_ = 'Walls [old]*?'
 ok(fnm_.fnmatchcase(hl_odd_, hlc_.glob_escape(hl_odd_)) and not fnm_.fnmatchcase('Walls o*?', hlc_.glob_escape(hl_odd_)),
    'hl: a layer path with [, * and ? becomes a pattern matching it alone')
@@ -3567,6 +3798,45 @@ hl_note_ = [hlc_.unknown_notice(hl_unr_, hl_un_), hlc_.unknown_notice(hl_mixr_, 
 ok(hl_note_[0].startswith('HL recognised none') and "didn't recognise 1 of" in hl_note_[1] and 'set its role' in hl_note_[1]
    and hl_note_[2] is None,
    f'hl: layers HL knows no name of are said, more strongly when it knows none, and not when it knows all: {hl_note_}')
+hl_solid_ = {'Reference': 1, 'Plans::Walls': 14, '2D & Page Border': 2, 'Elevations': 1}
+hl_solidr_ = hlc_.resolve(hl_solid_, {})
+hl_single_ = {'2D & Page Border': 2}
+hl_single_note_ = ('2D & Page Border is left out by its name but holds 2 solids. '
+                   'If they should be drawn, choose its role under Draws as.')
+ok(hlc_.solid_notice(hl_solidr_, hl_single_) == hl_single_note_,
+   'hl: one layer left out by name is named with its solid count')
+ok(hlc_.solid_notice(hl_solidr_, hl_solid_) == '3 layers left out by their names hold solids: '
+   '2D & Page Border (2), Elevations (1), Plans::Walls (14). If they should be drawn, choose their roles under Draws as.',
+   'hl: several layers left out by name are listed by full path and solid count, in name order')
+hl_more_solids_ = dict(hl_solid_, Section=1, Layout=3)
+ok(hlc_.solid_notice(hlc_.resolve(hl_more_solids_, {}), hl_more_solids_) == '5 layers left out by their names hold '
+   'solids: 2D & Page Border (2), Elevations (1), Layout (3) and 2 more. '
+   'If they should be drawn, choose their roles under Draws as.',
+   'hl: at most three layers left out by name are listed, followed by how many more there are')
+ok(hlc_.solid_notice(hlc_.resolve(hl_single_, {'2D & Page Border': hlc_.SKIP}), hl_single_) is None,
+   'hl: a layer set to Leave out does not warn about its solids')
+ok(hlc_.solid_notice(hl_solidr_, {'2D & Page Border': 0}) is None and hlc_.solid_notice(hl_solidr_, {}) is None,
+   'hl: a layer left out by name with only curves does not warn')
+hl_inherited_ = {'Group::Plans': 1}
+ok(hlc_.solid_notice(hlc_.resolve(hl_inherited_, {'Group': hlc_.SKIP}), hl_inherited_) is None,
+   'hl: a sublayer inheriting a stored Leave out role does not warn')
+hl_quiet_ = dict.fromkeys(('Scale Figures', 'Render Lights', 'Clipping Planes', 'Section Planes', '3D Humans',
+                          'Reference::Plans'), 1)
+ok(all(hlc_.guess(p_) == hlc_.SKIP for p_ in hl_quiet_)
+   and hlc_.solid_notice(hlc_.resolve(hl_quiet_, {}), hl_quiet_) is None,
+   'hl: solids warn only if the match that left them out is a drawing word')
+hl_named_below_ = {'Reference::Group::Notes': 1}
+hl_stored_above_ = {'Reference::Group': 'building'}
+ok(hlc_.solid_notice(hlc_.resolve(hl_named_below_, hl_stored_above_), hl_named_below_, hl_stored_above_) ==
+   'Reference::Group::Notes is left out by its name but holds 1 solid. '
+   'If it should be drawn, choose its role under Draws as.',
+   'hl: the solids notice uses the name match below the nearest stored role')
+ok(hlc_.solid_notice(hlc_.resolve(['Walls'], {}), {'Walls': 1}) is None,
+   'hl: a drawn layer with solids does not warn')
+hl_both_ = [*hl_single_, 'Layer 01']
+hl_bothr_ = hlc_.resolve(hl_both_, {})
+ok(hlc_.layer_notice(hl_bothr_, hl_both_, hl_single_) == hl_single_note_ + '\n' + hlc_.unknown_notice(hl_bothr_, hl_both_),
+   'hl: the solids line comes before the unrecognised layer names in the combined notice')
 hl_rm_ = [hlc_.removal(*a_) for a_ in ((0, False), (12, True), (1, False), (0, True))]
 ok(hl_rm_[0] is None and 'the roles HL kept on 12 layers and the dialog\'s remembered choices' in hl_rm_[1][0]
    and 'the role HL kept on 1 layer from' in hl_rm_[2][0] and hl_rm_[3][1].startswith('Removed the dialog\'s remembered')

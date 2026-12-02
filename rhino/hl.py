@@ -2,7 +2,7 @@
 name, the roles of a drawing's layers with where each came from, the request written from the dialog's choices, the
 standard views and a frame round what is drawn, and a fault of the model said in plain words with its fix.
 rhino/hidden_lines.py's dialog reads it from beside itself; tests/run.py checks it (group hl)."""
-import errno, math, os, re, sys
+import errno, fnmatch, math, os, re, sys, unicodedata
 
 MIN_WINDOW = (560, 420)
 
@@ -30,99 +30,230 @@ ROLES = (
     (SKIP, 'Leave out', 'Make2D drawings, notes, figures', None),
 )
 LABEL = {k: lab for k, lab, _, _ in ROLES}
-# words in a layer's name, whole or with a plural s, in the order tried: the first role with a word in the name wins.
-# Leave out is tried over the whole path; the rest over the layer's own name, then its parents' from the nearest.
+_MEMORY_ROLES = LABEL.keys() - {SKIP, 'hides'}
+_MEMORY_LIMIT = 500
+_GENERIC_NAME = re.compile(r'(?:default|layer|new layer|untitled|objects?|group|block|brep|mesh|surface|curve|'
+                           r'misc|temp|test)(?: ?[0-9]+)?')
+_DRAWING_WORDS = ('make2d hl 2d drawing plan section elevation axo axon axonometric layout anno annotation dim '
+                  'dimension text label note hatch poche construction guide')
+_CONTEXT_WORDS = 'context neighbour neighbor neighbouring neighboring surrounding adjacent'
+_SKIP_NAMES = {
+    'human', 'humans', '3d human', '3d humans', 'deleted', 'delete', 'cutter', 'cutters', 'image', 'images',
+    'site image', 'site images', 'base image', 'scale bar', 'scale bars', 'view cone', 'view cones',
+    'render light', 'render lights', 'adiabatic surface', 'adiabatic surfaces', 'illuminance',
+}
 
+# words in a layer's name, whole or with a plural s (es after s, x, z, ch or sh), in the order tried: the first role
+# with a word in the name wins. Leave out is tried over the whole path; the rest over the layer's own name, then its
+# parents' from the nearest.
 WORDS = (
-    (SKIP, 'make2d hl plan plans axo axon axonometric section elevation layout anno annotation dim dims dimension '
-           'text label note figure people person camera clipping drawing 2d poche construction guide arrow '
-           'hatch scrap reference'),
-    ('ground', 'ground terrain topo topography landform earth grade base grass lawn curb kerb soil'),
+    (SKIP, _DRAWING_WORDS + ' figure people person camera clipping arrow scrap reference'),
+    ('ground', 'ground terrain topo topography landform earth grade grass lawn curb kerb soil landscape hardscape '
+               'paving meadow gravel yard road sidewalk park'),
     ('trees', 'tree vegetation planting plant shrub foliage hedge bush greenery'),
     ('texture', 'tile tiling texture cladding shingle siding brick'),
     ('lines', 'line swing grid property parcel setback marking contour'),
-    ('context', 'context neighbour neighbor neighbouring neighboring surrounding existing adjacent sitebuilding '
-                'street city'),
+    ('context', _CONTEXT_WORDS + ' city existing sitebuilding street streetlight hydrant'),
     ('furniture', 'furniture furnishing chair table desk bed sofa couch cabinet shelf shelving casework fixture '
-                  'kitchen bedroom bathroom washroom toilet sink counter appliance'),
+                  'kitchen bedroom bathroom washroom toilet sink counter appliance bench furnish shelves seating '
+                  'stool dresser lamp luminaire carpet credenza daybed piano tv laundry'),
     ('detail', 'detail facade glass glazing window door mullion frame railing rail handrail balustrade guardrail beam '
-               'joist rafter purlin louvre louver trim'),
-    ('building', 'building house wall floor floorplate slab roof stair column core elevator shaft structure'),
+               'joist rafter purlin louvre louver trim guard shading skylight glaze fencing aperture knob switch '
+               'fascia gutter flashing baseboard stud lintel panel screw gasket pipe membrane'),
+    ('building', 'building house wall floor floorplate slab roof stair column core elevator shaft structure post '
+                 'ceiling balcony balconies terrace parapet foundation partition lift pillar'),
 )
-_RX = [(role, re.compile(r'\b(?:%s)(?:s|es)?\b' % '|'.join(re.escape(w) for w in sorted(words.split(), key=len,
-       reverse=True)))) for role, words in WORDS]
-_PHRASES = {'scale figure': SKIP, 'site element': 'ground', 'ground floor': 'building'}
+_DRAWING_WORDS = set(_DRAWING_WORDS.split())
+_MAKE2D = {'Curves', 'Tangents', 'SceneSilhouetteCurves', 'ClippingPlaneIntersections'}   # under Visible or Hidden
+_CONTEXT_WORDS = set(_CONTEXT_WORDS.split())
+_RX = [(role, re.compile(r'\b(%s)(?:s|(?:(?<=[sxz])|(?<=[cs]h))es)?\b' %
+                         '|'.join(re.escape(w) for w in sorted(words.split(), key=len, reverse=True))))
+       for role, words in WORDS]
+_PHRASES = {
+    'scale figure': SKIP, 'site element': 'ground', 'ground floor': 'building',
+    'cutting plane': SKIP, 'section plane': SKIP,
+    'garden bed': 'ground', 'plant bed': 'ground', 'sand pit': 'ground',
+    'play surface': 'ground', 'site base': 'ground', 'model base': 'ground', 'terrain base': 'ground',
+    'site massing': 'context', 'urban massing': 'context', 'site building': 'context', 'site roof': 'context',
+    'outside building': 'context', 'built in': 'furniture', 'base furniture': 'furniture', 'base cabinet': 'furniture',
+    '1 bed': 'building', '2 bed': 'building', '3 bed': 'building', '4 bed': 'building', '1 bedroom': 'building',
+    '2 bedroom': 'building', '3 bedroom': 'building', '4 bedroom': 'building', 'base building': 'building',
+}
+
+
+def _split_name(name):
+    name = re.sub(r'([a-z])([A-Z])', r'\1 \2', name)
+    return re.sub(r'^([0-9]{2,})(?=[a-zA-Z])', r'\1 ', name)
 
 
 def words_of(name):
     """a layer name as lower-case words: 'Roof Tiles' 'roof tiles', 'base/ground' 'base ground', 'GlassDoor' 'glass
     door'"""
-    name = re.sub(r'([a-z])([A-Z])', r'\1 \2', name)
-    return ' '.join(re.findall(r'[a-z0-9]+', name.lower()))
+    return ' '.join(re.findall(r'[a-z0-9]+', _split_name(name).lower()))
+
+
+def memory_key(name):
+    """the key a layer name's role is remembered under: its words in any script, or None for a generic name, one with no
+    letter or a single latin letter"""
+    name = _split_name(unicodedata.normalize('NFC', name))
+    key = ' '.join(''.join(c if unicodedata.category(c)[0] in 'LNM' else ' ' for c in name).split())
+    if not any(c.isalpha() for c in key):
+        return None
+    if unicodedata.name(key[0], '').startswith('LATIN ') and all(unicodedata.category(c)[0] == 'M' for c in key[1:]):
+        return None
+    key = unicodedata.normalize('NFC', key.casefold())
+    return None if _GENERIC_NAME.fullmatch(key) else key
+
+
+def remembered_roles(value):
+    if not isinstance(value, dict) or any(not isinstance(r, str) for r in value.values()):
+        return {}
+    return dict([(k, r) for k, r in value.items() if r in _MEMORY_ROLES and memory_key(k) == k][-_MEMORY_LIMIT:])
+
+
+def remember(mine, chosen):
+    mine = remembered_roles(mine)
+    for path, role in chosen.items():
+        key = memory_key(path.rsplit('::', 1)[-1])
+        if key:
+            mine.pop(key, None)
+            if role in _MEMORY_ROLES:
+                mine[key] = role
+    return dict(list(mine.items())[-_MEMORY_LIMIT:])
+
+
+def _name_match(name, roles=None):
+    """(role, matched word or phrase) in a single layer name"""
+    w = words_of(name)
+    if w in _SKIP_NAMES and (roles is None or SKIP in roles):
+        return SKIP, w
+    if name.strip().lower() == 'base' and (roles is None or 'ground' in roles):
+        return 'ground', 'base'
+    for ph, role in _PHRASES.items():
+        if (roles is None or role in roles) and re.search(r'\b%ss?\b' % ph, w):
+            return role, ph
+    for role, rx in _RX:
+        if (roles is None or role in roles) and (match := rx.search(w)):
+            return role, match[1]
+    return None, None
 
 
 def role_of_name(name, roles=None):
-    """the first role of WORDS (of roles, when given) with a word in the layer name, or None"""
-    w = words_of(name)
-    for ph, role in _PHRASES.items():
-        if (roles is None or role in roles) and re.search(r'\b%ss?\b' % ph, w):
-            return role
-    for role, rx in _RX:
-        if (roles is None or role in roles) and rx.search(w):
-            return role
+    """the first role with a name match (of roles, when given), or None"""
+    return _name_match(name, roles)[0]
+
+
+def _skip_word(parts):
+    for part in parts:
+        _, word = _name_match(part, (SKIP,))
+        if word:
+            return word
     return None
+
+
+def _make2d_at(parts):
+    """number of path parts through the two layers Make2D makes under its own, whatever that one is called, or zero"""
+    return next((i + 2 for i in range(len(parts) - 1) if parts[i] in ('Visible', 'Hidden') and parts[i + 1] in _MAKE2D),
+                0)
+
+
+def copied_by_make2d(path):
+    """whether a layer is Make2D's copy of a model layer; the copy takes its user text, HL's role included"""
+    parts = path.split('::')
+    return 0 < _make2d_at(parts) < len(parts)
 
 
 def guess(path):
-    """the role a layer's full path suggests, or None: Leave out where any part of the path asks for it, else the role
-    of its own name, else of its nearest parent's"""
-    parts = path.split('::')
-    if any(role_of_name(p, (SKIP,)) for p in parts):
-        return SKIP
-    rest = tuple(k for k, _, _, _ in ROLES if k != SKIP)
-    for p in reversed(parts):
-        r = role_of_name(p, rest)
-        if r:
-            return r
-    return None
+    """the role a layer's full path suggests, or None: Leave out where any part of the path asks for it or the path is
+    Make2D's, else context
+    where a parent is named Context or similar and the name suggests one of SUBJECT, else the role of its own name, else
+    of its nearest parent's"""
+    return _guess_parts(path.split('::'))[0]
 
 
-def resolve(paths, stored):
+def _remembered_role(name, mine):
+    role = mine.get(memory_key(name)) if mine else None
+    return role if isinstance(role, str) and role in _MEMORY_ROLES else None
+
+
+def _guess_parts(parts, inherited=None, mine=None):
+    own = parts[-1]
+    remembered = _remembered_role(own, mine)
+    subject_allowed = inherited is None or inherited in SUBJECT
+    if not subject_allowed and remembered in SUBJECT:
+        remembered = None
+    if (inherited is None and _make2d_at(parts)) or _skip_word(parts[:-1] if remembered else parts):
+        return SKIP, 'name'
+    role = SKIP if remembered and _skip_word((own,)) else role_of_name(own)
+    how = 'name'
+    if remembered and remembered != role:
+        role, how = remembered, 'yours'
+    if inherited and not role:
+        return inherited, 'parent'
+    if role and role not in SUBJECT:
+        return role, how
+    for parent in reversed(parts[:-1]):
+        r, word = _name_match(parent)
+        remembered = _remembered_role(parent, mine)
+        if (subject_allowed and r == 'context' and word in _CONTEXT_WORDS and role in SUBJECT
+                and remembered in (None, 'context')):
+            return 'context', 'parent'
+        if not role:
+            role = remembered or r
+            if remembered and remembered != r:
+                how = 'parent'
+            if role and role not in SUBJECT:
+                return role, how
+    if inherited and inherited not in SUBJECT:
+        return inherited, 'parent'
+    return (role, how) if role else (None, 'default')
+
+
+def _stored_at(parts, stored):
+    """number of path parts through the nearest parent with a stored role, or zero"""
+    return next((i for i in range(len(parts) - 1, 0, -1) if stored.get('::'.join(parts[:i])) in LABEL), 0)
+
+
+def resolve(paths, stored, mine=None):
     """{full path: (role, how)} for the layers given, from the roles stored on layers ({full path: role}): how is 'set'
     (stored on the layer), 'parent' (a parent's stored Leave out, or its stored role where the name suggests none, or
-    suggests one of SUBJECT under a stored role outside SUBJECT, so Walls under a layer set to context draws as
-    context), 'name' (guessed from its name or a parent's; a Leave out word above the nearest parent with a stored role
-    does not count, so setting Plans to building draws Plans::Walls) or 'default' (building)"""
-    keys = set(LABEL)
+    suggests one of SUBJECT under a stored role outside SUBJECT or a parent named Context or similar), 'name'
+    (guessed from its name or a parent's; a Leave out word above the nearest parent with a stored role
+    does not count, so setting Plans to building draws Plans::Walls), 'yours' (from mine, {name key: role}) or
+    'default' (building). a remembered role replaces a name guess without lifting Leave out from a parent"""
     out = {}
     for p in paths:
-        if stored.get(p) in keys:
+        if stored.get(p) in LABEL:
             out[p] = (stored[p], 'set')
             continue
         parts = p.split('::')
-        anc = ['::'.join(parts[:i]) for i in range(len(parts) - 1, 0, -1)]   # nearest first
-        up = next((a for a in anc if stored.get(a) in keys), None)
-        if up and stored[up] == SKIP:
+        at = _stored_at(parts, stored)
+        inherited = stored['::'.join(parts[:at])] if at else None
+        if inherited == SKIP:
             out[p] = (SKIP, 'parent')
             continue
-        below = '::'.join(parts[len(up.split('::')):]) if up else p   # a role kept above settles the names above it
-        own = guess(parts[-1]) if guess(below) != SKIP else SKIP
-        if up and own in SUBJECT and stored[up] not in SUBJECT:
-            own = None
-        if own:
-            out[p] = (own, 'name')
-        elif up:
-            out[p] = (stored[up], 'parent')
-        elif guess(p):
-            out[p] = (guess(p), 'name')
-        else:
-            out[p] = ('building', 'default')
+        role, how = _guess_parts(parts[at:], inherited, mine)
+        out[p] = (role or 'building', how)
     return out
 
 
 def glob_escape(path):
     """a layer path as a pattern for the request's layers that matches it alone"""
     return re.sub(r'([*?\[])', r'[\1]', path)
+
+
+def group_for_layer(path, groups):
+    return next((g for g in groups if any(fnmatch.fnmatchcase(path, p) for p in g['layers'])
+                 and not any(fnmatch.fnmatchcase(path, p) for p in g.get('not_layers', []))), None)
+
+
+def drawing_roles(res, paths, req):
+    return {p: 'building' if req and res[p][0] == SKIP and group_for_layer(p, req['groups']) else res[p][0]
+            for p in paths}
+
+
+def cut_index(ids, previous, defaults=()):
+    return next((ids.index(i) for i in (previous, *defaults) if i in ids), 0 if ids else -1)
 
 
 # depth bands at a quarter and three fifths of how far the subject runs beyond the cut
@@ -389,7 +520,8 @@ LAYER_TREES = (('role', 'By role (recommended)'), ('model', 'As in my model'))
 LAYER_TREES_SAY = dict(
     role='Draws by role, then kind of line and distance, on HL\'s layers.',
     model='Draws each line under the layer of your model it came from, by kind of line; prints the same.')
-WHY = dict(set='set by you', name='its name', parent='its parent', default='not a name HL knows')
+WHY = dict(set='set by you', name='its name', parent='its parent', yours='set by you in another model',
+           default='not a name HL knows')
 
 
 def layer_tree_choice(saved, user):
@@ -473,6 +605,37 @@ def unknown_notice(res, paths):
                 'furniture or trees, set its role under Draws as.')
     return ('HL didn\'t recognise %d of these layer names, so they draw as Building. If some are context, ground, '
             'furniture or trees, set their role under Draws as.' % n)
+
+
+def solid_warning_paths(res, paths, stored=None):
+    stored = stored or {}
+    for p in paths:
+        if res[p] == (SKIP, 'name'):
+            parts = p.split('::')
+            at = _stored_at(parts, stored)
+            if (not at and _make2d_at(parts)) or _skip_word(parts[at:]) in _DRAWING_WORDS:
+                yield p
+
+
+def solid_notice(res, solids, stored=None):
+    layers = sorted(solid_warning_paths(res, (p for p, n in solids.items() if n > 0), stored))
+    if not layers:
+        return None
+    if len(layers) == 1:
+        p = layers[0]
+        n = solids[p]
+        what, who = ('solid', 'it') if n == 1 else ('solids', 'they')
+        return (f'{p} is left out by its name but holds {n} {what}. '
+                f'If {who} should be drawn, choose its role under Draws as.')
+    names = ', '.join(f'{p} ({solids[p]})' for p in layers[:3])
+    if len(layers) > 3:
+        names += f' and {len(layers) - 3} more'
+    return (f'{len(layers)} layers left out by their names hold solids: {names}. '
+            'If they should be drawn, choose their roles under Draws as.')
+
+
+def layer_notice(res, paths, solids, stored=None):
+    return '\n'.join(filter(None, (solid_notice(res, solids, stored), unknown_notice(res, paths)))) or None
 
 
 def removal(n_roles, choices):

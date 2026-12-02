@@ -63,7 +63,7 @@ On Windows, nothing needs unblocking either. A package downloaded in a browser l
    - a named view, as it was saved, with its own camera and lens; the clipping planes of the viewport you are in still cut it;
    - **Section** from one of the model's clipping planes, looking at the side it keeps.
 4. Set the **Scale** you print at, for example 100 for 1:100, and a **Name**. The scale sets the line weights and the size on paper of the SVG and Illustrator files; the drawing HL adds to Rhino, and its DXF, are at the model's true size whatever the scale. A sheet past 5.8 m, with no object far from the rest making it so, is drawn as at the largest standard scale that fits A0, with that scale's line weights and no Illustrator or SVG file.
-5. Check the list of layers on the right. Each layer draws in a role. HL guesses the role from the layer's name, and the Why column says how it chose; change any that are wrong (see Layer roles below). When HL does not recognise some of the names, an orange line under the list says so: those layers draw as Building until you set their role.
+5. Check the list of layers on the right. Each layer draws in a role. The Why column says how HL chose it; change any that are wrong (see Layer roles below). When HL does not recognise some of the names, an orange line under the list says so: those layers draw as Building until you set their role. The orange line also lists layers that hold solids but are left out because a name such as Plans or Make2D suggests linework; change their roles under **Draws as** if they should be drawn.
 6. Check **Line weights** and the three boxes under it (see Line weights below). A grey line under each says what it does.
 7. To have the drawing as a file too, tick it under **Also save**: Illustrator (.ai), SVG or DXF, any or none. **Save files in** appears once one is ticked.
 8. Click **Draw**. The line above it says where the drawing goes.
@@ -74,7 +74,7 @@ The drawing is added to the model under the layer `HL::NAME`, at the model's tru
 
 HL never saves your model. What it adds is in the open model: the drawing on its layer `HL::NAME`, the roles you set on the layers, and the dialog's remembered choices. On Windows they reach your file when you save it. On a Mac, Rhino saves a model's changes into its file as you work (macOS Auto Save), so they reach the file without you saving, as a Make2D drawing does. To undo them:
 - **the drawing**: Undo straight after, or delete its layer `HL::NAME`. Drawing again with the same name replaces it.
-- **the roles and the remembered choices**: under Advanced, **Remove HL's settings from this model**. It asks first, and leaves the drawings alone.
+- **the roles and dialog choices saved in this model**: under Advanced, **Remove HL's settings from this model**. It asks first and leaves the drawings and this computer's remembered role guesses alone.
 - **everything since you last saved**: Revert Changes when closing, or File, Revert To.
 
 If nothing is selected and more than 2,000 objects would be drawn, HL asks first, since a drawing that size can take many minutes.
@@ -113,10 +113,13 @@ The frame fits the building, with a margin; the ground is cut off at the frame.
 | Leave out | Make2D drawings, notes, scale figures | not drawn, hides nothing |
 
 - To change a layer's role, choose another under **Draws as**. Point at the list to read what each role does.
-- The list shows top-level layers, and a sublayer takes its parent's role unless its own name says otherwise. Under a layer you set to Context, Ground, See-through, Lines on the ground or Hides, a sublayer's name can make it another of those or leave it out, but not Building, Building detail, Furniture or Texture: Walls under a layer set to Context draw as context. Tick **Show sublayers** to set a sublayer on its own.
-- The Why column says how a layer got its role: set by you, its name, its parent, or not a name HL knows, which draws as Building.
-- A layer's name decides its first guess. Plans, Section, Axo, Make2D, Layout, Reference and annotation layers are left out, so earlier drawings and reference geometry in the model are not drawn.
+- The list shows top-level layers, and a sublayer takes its parent's role unless HL has a choice or a guess for the sublayer's own name. Under a layer you set to Context, Ground, See-through, Lines on the ground or Hides, a sublayer's name can make it another of those or leave it out, but not Building, Building detail, Furniture or Texture: Walls under a layer set to Context draw as context. The same rule applies under names such as Context and Neighbours. Tick **Show sublayers** to set a sublayer on its own.
+- The Why column says how a layer got its role: set by you, set by you in another model, its name, its parent, or not a name HL knows, which draws as Building.
+- If you haven't set a role, HL guesses from any choice it remembers for that name, then from the name itself. Names such as Plans, Section, Axo, Make2D, Layout and Reference still leave out sublayers even if a remembered choice makes the parent draw. Set the parent's role in this model to override its name. Base means Ground on its own or in Site Base, Model Base or Terrain Base; Base Slab draws as Building.
 - The roles you set are saved in the model, so the next HL opens with them.
+- HL leaves out what Make2D drew, known by its layers (`Visible::Curves` and the like), whatever the layer above them is called. Make2D copies a layer's role onto its drawing, so HL ignores roles kept on those copies: one you set there lasts for that drawing only. To keep drawing them, set the role of the layer above.
+- When a **Draw** goes ahead, HL remembers the layer names and roles you picked under **Draws as** for other models. It keeps the last 500 names, skipping generic names such as Default and Layer 01. Picking **Leave out** or **Hides, not drawn** forgets the old choice for that name.
+- To clear the remembered roles, close HL and remove `roles` from `~/.rhinocode/kit-hl/settings.json`, or delete the file to clear all HL preferences. The preference list stays on this computer; a saved `hl.log` can name layers left out of the drawing.
 
 ## Line weights
 

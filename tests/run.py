@@ -3399,16 +3399,44 @@ import fnmatch as fnm_
 import hl as hlc_
 ok(hlc_.fit_window(900, 650, 1440, 900) == (900, 650),
    'hl: a window that fits the working area keeps its wanted size')
-ok(hlc_.fit_window(900, 1200, 1440, 900) == (900, 820),
-   'hl: a tall window leaves 80 below the working area height')
-ok(hlc_.fit_window(1800, 650, 1440, 900) == (1360, 650),
-   'hl: a wide window leaves 40 on each side of the working area')
+
+
+def ratio_(a, b):
+    lum = [sum(k * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+               for k, c in zip((0.2126, 0.7152, 0.0722), x)) for x in (a, b)]
+    return (max(lum) + 0.05) / (min(lum) + 0.05)
+
+
+ok(all(ratio_(hlc_.muted(t_, b_), b_) >= 4.5 for t_, b_ in (
+    ((1, 1, 1, 0.85), (50 / 255,) * 3), ((0, 0, 0, 0.85), (236 / 255,) * 3), ((0, 0, 0, 1), (240 / 255,) * 3))),
+   "hl: the hints' grey is at least 4.5:1 on a Mac, dark or light, and on Windows")
+ok(hlc_.DEFAULT_WINDOW == (980, 540)
+   and hlc_.fit_window(*hlc_.DEFAULT_WINDOW, 1093, 570, (16, 40)) == (980, 530)
+   and hlc_.fit_window(*hlc_.DEFAULT_WINDOW, 1093, 580, (16, 40)) == (980, 540),
+   'hl: the 980 x 540 client shrinks only when the Windows frame would exceed the working area')
+ok(hlc_.fit_window(1800, 1200, 1440, 900, (16, 40)) == (1424, 860),
+   'hl: a window larger than the desktop fits its client and frame inside the working area')
 ok(hlc_.fit_window(900, 1200, 400, 300) == (400, 300),
    'hl: a working area smaller than the minimum gets the area itself')
-ok(hlc_.fit_window(100, 100, 1440, 900) == hlc_.MIN_WINDOW == (560, 420),
+ok(hlc_.fit_window(100, 100, 1440, 900) == hlc_.MIN_WINDOW == (660, 420),
    'hl: a small wanted window is raised to the minimum size')
-ok(hlc_.fit_window(900, 1200, 600, 460) == hlc_.MIN_WINDOW,
-   'hl: the minimum takes precedence over margins when the area can hold it')
+ok(hlc_.fit_window(900, 1200, 600, 460, (16, 40)) == (584, 420),
+   'hl: a screen smaller than the minimum still fits the frame')
+ok(hlc_.more_header(False, 225, 'm', 'role', False) == 'More options'
+   and hlc_.more_header(True, 225, 'm', 'role', False) == 'More options: within 225 m'
+   and hlc_.more_header(False, 12.5, 'ft', 'model', False) == 'More options: layers as in my model'
+   and hlc_.more_header(False, 225, 'm', 'role', True) == 'More options: colours from the model'
+   and hlc_.more_header(True, 12.5, 'ft', 'model', True)
+   == 'More options: within 12.5 ft, layers as in my model, colours from the model',
+   'hl: the closed More options header names every active non-default option, with distance in model units')
+hl_controls_ = ('what view scale name cut weights depth depth_single merge hidden add out_box out_pick only_within '
+                'reach layer_tree colours subs more_exp adv_exp req_open req_clear req_save check parent updates '
+                'forget go cancel grid').split() + [k_ for k_, _, _ in hlc_.SAVES]
+ok(all(hlc_.HELP.get(k_) for k_ in hl_controls_)
+   and hlc_.HELP['weights'] == hlc_.WEIGHTS_SAY and hlc_.HELP['layer_tree'] == hlc_.LAYER_TREES_SAY
+   and all(hlc_.HELP['weights'].get(k_) for k_, _ in hlc_.WEIGHTS)
+   and all(hlc_.HELP['layer_tree'].get(k_) for k_, _ in hlc_.LAYER_TREES),
+   'hl: every dialog choice and box has help, including each weight and layer arrangement')
 hl_fit_items_ = [('ground', 'Ground', False), ('wall2', 'Walls', False), ('curve', 'Walls', True),
                  ('detail', 'Detail', False), ('skip', 'Notes', False), ('unknown', 'Other', False),
                  ('wall1', 'Walls', False), ('line', 'Lines', True)]
@@ -3989,6 +4017,14 @@ hl_top_ = hlc_.top_rows(list(hl_cnt_), hl_rres_, hl_cnt_)
 ok(hl_top_ == [('PROJECT', 15, 'building', 'set', 1), ('Plans', 7, 'skip', 'name', 0)],
    f'hl: the streamlined list has a row a top-level layer, counting what lies under it and how many of its sublayers '
    f'draw in another role (roof tiles as texture under a building): {hl_top_}')
+hl_cnt_subs_ = {'Plans::Walls': 7, 'Model::Windows': 2, 'Model::Doors': 3, 'Mix::Doors': 4, 'Mix::Walls': 5,
+                'Full': 1, 'Full::Doors': 6, 'Set::Windows': 4, 'Set::Doors': 2}
+hl_top_subs_ = hlc_.top_rows(hl_cnt_subs_, hlc_.resolve(
+    [*hl_cnt_subs_, 'Plans', 'Model', 'Mix', 'Set'], {'Set': 'building'}), hl_cnt_subs_)
+ok(hl_top_subs_ == [('Model', 5, 'detail', 'subs', 0), ('Mix', 9, 'building', 'default', 1),
+                     ('Full', 7, 'building', 'default', 1), ('Set', 6, 'building', 'set', 2),
+                     ('Plans', 7, 'skip', 'name', 0)] and hlc_.why('subs') == 'its sublayers',
+   f'hl: only an empty, unset parent shows the shared role of its object-holding sublayers: {hl_top_subs_}')
 hl_wreq_ = hlc_.request_from('s', 100, {'Walls': 'building', 'Glass': 'detail', 'Site': 'ground'})
 hl_wroles_ = {'Walls': 'building', 'Glass': 'detail', 'Site': 'ground'}
 hl_house_ = hlc_.with_weights(hl_wreq_, 'house')

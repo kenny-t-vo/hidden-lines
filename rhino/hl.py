@@ -4,13 +4,20 @@ standard views and a frame round what is drawn, and a fault of the model said in
 rhino/hidden_lines.py's dialog reads it from beside itself; tests/run.py checks it (group hl)."""
 import errno, fnmatch, math, os, re, sys, unicodedata
 
-MIN_WINDOW = (560, 420)
+DEFAULT_WINDOW = (980, 540)
+MIN_WINDOW = (660, 420)
 
 
-def fit_window(want_w, want_h, area_w, area_h):
-    """client size within the working area, with 40 a side and 80 total vertically where the minimum fits"""
-    return tuple(min(area, max(low, min(want, area - 80)))
-                 for want, area, low in zip((want_w, want_h), (area_w, area_h), MIN_WINDOW))
+def muted(text, back):
+    """the hints' colour: 65 % of the text's (r, g, b, a), each 0 to 1, over the background's (r, g, b)"""
+    w = 0.65 * text[3]
+    return tuple(w * t + (1 - w) * b for t, b in zip(text, back))
+
+
+def fit_window(want_w, want_h, area_w, area_h, frame=(0, 0)):
+    """client size within the working area after reserving the window frame"""
+    return tuple(max(0, min(area - trim, max(low, want)))
+                 for want, area, low, trim in zip((want_w, want_h), (area_w, area_h), MIN_WINDOW, frame))
 
 
 ROLE_KEY = 'kit.hl.role'         # a layer's user text holding its role
@@ -504,9 +511,12 @@ def top_rows(paths, res, count):
     for top in seen:
         under = [p for p in paths if p == top or p.startswith(top + '::')]
         role, how = res[top]
-        other = sum(1 for p in under if p != top and res[p][0] != role)
+        sub_roles = [res[p][0] for p in under if p != top and count[p]]
+        other = sum(r != role for r in sub_roles)
+        if not count.get(top) and how != 'set' and other and len(set(sub_roles)) == 1:
+            role, how, other = sub_roles[0], 'subs', 0
         out.append((top, sum(count[p] for p in under), role, how, other))
-    return out
+    return sorted(out, key=lambda row: row[2] == SKIP)
 
 
 BIG = 2000      # objects drawn with nothing selected past which Draw asks first: the model's 3,312 took 43 minutes to export
@@ -520,8 +530,54 @@ LAYER_TREES = (('role', 'By role (recommended)'), ('model', 'As in my model'))
 LAYER_TREES_SAY = dict(
     role='Draws by role, then kind of line and distance, on HL\'s layers.',
     model='Draws each line under the layer of your model it came from, by kind of line; prints the same.')
+HELP = dict(
+    idle='Point at a choice to read what it does.',
+    what='Draw only the selected objects, or everything visible in this viewport.',
+    view='Choose the viewport, a standard or named view, or a section from a clipping plane.',
+    scale='Set the drawing scale. The size on paper is shown below.',
+    name='Name the drawing’s layer and any files you save.',
+    cut='Choose the role drawn as the cut where a clipping plane cuts it.',
+    weights=WEIGHTS_SAY,
+    depth='Lines further past the section, or further back without one, are drawn a step lighter.',
+    depth_single='One weight per role draws every line of a role at one weight, so lines are not lighter with distance.',
+    depth_off='Lighter with distance is off.',
+    merge='Where two lines run closer than about 0.2 mm on paper, only the heavier is drawn. Off, both are drawn.',
+    hidden="Also draws the lines hidden behind surfaces, dashed, on their own layer, as Make2D's option does; "
+           'drawing takes longer.',
+    add='Add the drawing as layered curves at model size in this model.',
+    ai='Save a layered Illustrator file.', svg='Save an SVG for a browser or Inkscape.',
+    dxf='Save a DXF for AutoCAD.',
+    out_box='Save files in a folder of the drawing’s name here.', out_pick='Choose where to save the drawing’s files.',
+    only_within='Objects wholly further than this from the camera, or past the section or the front of the '
+                'drawing in a parallel view, are left out: they are not drawn and hide nothing.',
+    layer_tree=LAYER_TREES_SAY,
+    colours="Each line takes the colour of the object it came from, as Rhino shows it; the print widths stay HL's.",
+    subs="A sublayer takes its parent's role unless its name says otherwise: tick Show sublayers to set one on its own.",
+    more_exp='Set a distance limit, the drawing’s layer structure or its colours in Rhino.',
+    adv_exp='Use a request file, check the model, or change where the drawing goes in Rhino.',
+    req_open='Draw from a saved request file instead of the layers.',
+    req_clear='Clear the request file and draw from the layers again.',
+    req_save='Save the current drawing choices as a request file.',
+    check='List the model’s problems without drawing.',
+    parent='Set the parent layer for the drawing. Separate levels with ::.',
+    updates='Check GitHub once a day and show a link if there is a newer version.',
+    forget='Remove the layer roles and dialog choices saved in this model. The drawings stay.',
+    go='Draw with the current choices.', cancel='Close without drawing or saving these drawing choices.',
+    grid='Choose a role under Draws as to change how a layer draws.')
+HELP['reach'] = HELP['only_within']
 WHY = dict(set='set by you', name='its name', parent='its parent', yours='set by you in another model',
-           default='not a name HL knows')
+           default='not a name HL knows', subs='its sublayers')
+
+
+def more_header(only_within, reach, unit, layer_tree, colours):
+    choices = []
+    if only_within:
+        choices.append('within {:g} {}'.format(reach, unit))
+    if layer_tree == 'model':
+        choices.append('layers as in my model')
+    if colours:
+        choices.append('colours from the model')
+    return 'More options' + (': ' + ', '.join(choices) if choices else '')
 
 
 def layer_tree_choice(saved, user):

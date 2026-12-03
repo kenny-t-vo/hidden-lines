@@ -2189,6 +2189,9 @@ def dialog(doc, vp):
     st = dict(req=None, path=None, objs=None, rows=[], chosen={}, boxes={}, built=None, form=None, oversize=None,
               left_out=set())
 
+    back, ink = drawing.SystemColors.WindowBackground, drawing.SystemColors.ControlText
+    muted = drawing.Color(*hl.muted((ink.R, ink.G, ink.B, ink.A), (back.R, back.G, back.B)))
+
     def label(text='', wrap=False, left=False, hint=False):
         x = forms.Label()
         x.Text = label_text(text)
@@ -2196,11 +2199,24 @@ def dialog(doc, vp):
             x.Wrap = forms.WrapMode.Word
         if wrap or left:
             x.TextAlignment = forms.TextAlignment.Left
-        if hint:                                       # a line saying what the control above it does
-            x.TextColor = drawing.SystemColors.DisabledText
+        if hint:
+            x.TextColor = muted
             x.Font = drawing.SystemFonts.Label(drawing.SystemFonts.Label().Size - 1)
-            x.Width = 330
         return x
+
+    def row(*controls, stretch=0, grow=False):
+        r = forms.TableRow()
+        for i, control in enumerate(controls):
+            r.Cells.Add(forms.TableCell(control, i == stretch))
+        r.ScaleHeight = grow
+        return r
+
+    def table(*rows, spacing=(8, 5)):
+        t = forms.TableLayout()
+        t.Spacing = drawing.Size(*spacing)
+        for r in rows:
+            t.Rows.Add(r)
+        return t
 
     dlg = forms.Dialog[bool]()
     dlg.Title = 'Hidden lines'
@@ -2212,11 +2228,12 @@ def dialog(doc, vp):
     scale.MinValue = 1
     scale.MaxValue = 100000
     scale.DecimalPlaces = 0
+    scale.Width = 85
     name = forms.TextBox()
-    size = label(left=True)
-    cut_text = label(left=True)
+    size = label(wrap=True, hint=True)
+    cut_text = label(wrap=True, hint=True)
     cut = forms.DropDown()
-    count_text = label(left=True)
+    count_text = label(wrap=True, hint=True)
     only_within = forms.CheckBox()
     only_within.Text = 'Only within'
     only_within.Checked = bool(last.get('only_within', settings().get('only_within', False)))
@@ -2228,54 +2245,37 @@ def dialog(doc, vp):
     unit = {'Millimeters': 'mm', 'Centimeters': 'cm', 'Meters': 'm', 'Kilometers': 'km',
             'Inches': 'in', 'Feet': 'ft', 'Yards': 'yd', 'Miles': 'mi'}.get(str(doc.ModelUnitSystem),
                                                                         str(doc.ModelUnitSystem))
-    reach_say = label('Objects wholly further than this from the camera, or past the section or the front of the '
-                      'drawing in a parallel view, are left out: they are not drawn and hide nothing.', True, hint=True)
     weights = forms.DropDown()
     for _, lab in hl.WEIGHTS:
         weights.Items.Add(lab)
     wkeys = [k for k, _ in hl.WEIGHTS]
-    weights_say = label('', True, hint=True)
     layer_tree = forms.DropDown()
     for _, lab in hl.LAYER_TREES:
         layer_tree.Items.Add(lab)
     tree_keys = [k for k, _ in hl.LAYER_TREES]
     layer_tree.SelectedIndex = tree_keys.index(hl.layer_tree_choice(last.get('layer_tree'), settings().get('layer_tree')))
-    tree_say = label(hl.LAYER_TREES_SAY[tree_keys[layer_tree.SelectedIndex]], True, hint=True)
-
-    def on_tree(*_):
-        tree_say.Text = hl.LAYER_TREES_SAY[tree_keys[layer_tree.SelectedIndex]]
-    layer_tree.SelectedIndexChanged += on_tree
     colours = forms.CheckBox()
     colours.Text = 'Colours from the model'
     colours.Checked = bool(last.get('colours', settings().get('colours', False)))
-    colours_say = label("Each line takes the colour of the object it came from, as Rhino shows it; the print widths "
-                        "stay HL's.", True, hint=True)
     depth = forms.CheckBox()
     depth.Text = 'Lighter with distance'
     depth.Checked = last.get('depth', True)
-    depth_say = label('', True, hint=True)
     merge = forms.CheckBox()
     merge.Text = 'Merge close lines'
     merge.Checked = bool(last.get('merge'))
-    merge_say = label('Where two lines run closer than about 0.2 mm on paper, only the heavier is drawn. Off, both '
-                      'are drawn.', True, hint=True)
     hidden = forms.CheckBox()
     hidden.Text = 'Draw hidden lines'
     hidden.Checked = bool(last.get('hidden'))
-    hidden_say = label('Also draws the lines hidden behind surfaces, dashed, on their own layer, as Make2D\'s option '
-                       'does; drawing takes longer.', True, hint=True)
     add = forms.CheckBox()
     add.Text = 'Add the drawing to this model'
     add.Checked = last.get('add', True)
     parent = forms.TextBox()
     parent.Text = last.get('parent') or OUT_LAYER
-    parent.Width = 220
     import System
     out_default = os.path.dirname(hl.out_folder(doc.Path, 'x', System.Environment.GetFolderPath(
         System.Environment.SpecialFolder.MyDocuments) or os.path.join(os.path.expanduser('~'), 'Documents')))
     out_box = forms.TextBox()
     out_box.Text = (last.get('out') or {}).get(doc.Path or '', out_default)
-    out_box.Width = 220
     out_pick = forms.Button()
     out_pick.Text = 'Choose...'
     ticked = last['save'] if 'save' in last else settings().get('save', [])   # the model's, else the user's last
@@ -2285,9 +2285,7 @@ def dialog(doc, vp):
         b_.Text, b_.Checked = lab, k in ticked
         save_boxes.append((k, b_))
     save_label = label('Save files in')
-    save_row = forms.DynamicLayout()                  # shown only when a file is ticked under Also save
-    save_row.Spacing = drawing.Size(6, 0)
-    save_row.AddRow(out_box, out_pick)
+    save_row = table(row(out_box, out_pick), spacing=(6, 0))
     subs = forms.CheckBox()
     subs.Text = 'Show sublayers'
     subs.Checked = bool(last.get('subs'))
@@ -2299,24 +2297,40 @@ def dialog(doc, vp):
     updates.CheckedChanged += lambda s, e: save_settings(update_check=bool(updates.Checked))
     forget = forms.Button()
     forget.Text = "Remove HL's settings from this model"
-    req_text = label('No request file: the layers decide.', left=True)
+    if os.name == 'nt':
+        from System.Windows import Thickness
+        forget.ControlObject.Padding = Thickness(6, 2, 6, 2)
+    req_text = label('No request file: the layers decide.', wrap=True)
     req_open, req_clear, req_save = forms.Button(), forms.Button(), forms.Button()
     req_open.Text, req_clear.Text, req_save.Text = 'Open...', 'Clear', 'Save as...'
+    unlimited = drawing.SizeF(float('inf'), float('inf'))
     msg = label('', True)
-    msg.Width = 760                                  # a long message wraps, so Cancel and Draw stay in view
-    dest = label('', True)
-    dest.Width = 900
+    if os.name == 'nt':
+        three_lines = label('Ag\nAg\nAg', True)
+        msg.ControlObject.MaxHeight = math.ceil(three_lines.GetPreferredSize(unlimited).Height)
+    elif sys.platform == 'darwin':
+        msg.ControlObject.MaximumNumberOfLines = System.IntPtr(3)
+    dest = label('Ag\nAg', True, hint=True)
+    dest.Height = int(math.ceil(dest.GetPreferredSize(unlimited).Height))
+    dest.Text = ''
+    dest.TextColor = drawing.SystemColors.ControlText
     go, cancel = forms.Button(), forms.Button()
     go.Text, cancel.Text = 'Draw', 'Cancel'
 
+    def message(text):
+        msg.Text = label_text(text)
+        msg.ToolTip = text
+
     grid = forms.GridView()
-    grid.Size = drawing.Size(660, 360)
     labels = [lab for _, lab, _, _ in hl.ROLES]
-    for i, (head, w, cell) in enumerate((('Layer', 170, None), ('Objects', 60, None), ('Draws as', 130, labels),
-                                          ('Why', 290, None))):
+    for i, (head, w, cell) in enumerate((('Layer', 140, None), ('Objects', 54, None), ('Draws as', 140, labels),
+                                          ('Why', 244, None))):
         c = forms.GridColumn()
         c.HeaderText = head
         c.Width = w
+        c.MinWidth = 90 if i == 0 else w
+        if i == 0:
+            c.Expand = True
         if cell:
             cc = forms.ComboBoxCell(i)
             cc.DataStore = cell
@@ -2325,15 +2339,22 @@ def dialog(doc, vp):
         else:
             c.DataCell = forms.TextBoxCell(i)
         grid.Columns.Add(c)
-    grid.ToolTip = '\n'.join('%s: %s' % (lab, say) for _, lab, say, _ in hl.ROLES)
-    NOTE = ('To change how a layer draws, choose its role under Draws as; point at the list to read what each role '
-            'does. A sublayer takes its parent\'s role unless its name says otherwise: tick Show sublayers to set one '
-            'on its own. The roles you set are saved on the layers, so the next HL opens with them.')
-    grid_note = label(NOTE, True)
-    grid_note.Width = 660
+    NOTE = 'To change how a layer draws, choose its role under Draws as. Roles are saved in this model.'
+    grid_note = label(NOTE, True, hint=True)
     unknown = label('', True)
-    unknown.Width = 660
-    unknown.TextColor = drawing.Colors.DarkOrange
+    # dark orange is 2.1:1 on windows' light grey, this brown orange 4.5:1
+    unknown.TextColor = drawing.Color.FromArgb(176, 84, 0) if back.R + back.G + back.B > 1.5 else drawing.Colors.DarkOrange
+    more_exp = None
+
+    left_scroll = forms.Scrollable()
+    left_scroll.Border = System.Enum.Parse(forms.BorderType, 'None')
+    left_scroll.ExpandContentWidth = True
+    left_scroll.ExpandContentHeight = True               # cocoa puts shorter content at the bottom
+    if os.name == 'nt':
+        from System.Windows.Controls import ScrollBarVisibility
+        left_scroll.ControlObject.Child.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+    elif sys.platform == 'darwin':
+        left_scroll.ControlObject.HasHorizontalScroller = False
 
     def drawn():
         """[(object, layer path)] the dialog's choice draws"""
@@ -2367,12 +2388,12 @@ def dialog(doc, vp):
         st['roles'] = hl.drawing_roles(res, count, st['req'])
         st['notice'] = None if st['req'] else hl.layer_notice(res, count, solids, stored)
         unknown.Text = label_text(st['notice'] or '')
+        unknown.Visible = bool(st['notice'])
         paths = sorted(count, key=lambda p: (res[p][0] == hl.SKIP, order.get(p, 0)))   # those left out last
         if subs.Checked:
             st['rows'] = [forms.GridItem(p, str(count[p]), hl.LABEL[res[p][0]], hl.why(res[p][1])) for p in paths]
         else:
             rows = hl.top_rows(sorted(count, key=lambda p: order.get(p, 0)), res, count)
-            rows.sort(key=lambda r: r[2] == hl.SKIP)
             st['rows'] = [forms.GridItem(t_, str(n), hl.LABEL[r], hl.why(h, d)) for t_, n, r, h, d in rows]
         grid.DataStore = st['rows']
         r_ = st['roles']
@@ -2515,33 +2536,75 @@ def dialog(doc, vp):
         return [k for k, b_ in save_boxes if b_.Checked and b_.Enabled]
 
     def say_dest(*_):
+        if isinstance(st['built'], str):
+            return message(st['built'])
         nm = name.Text.strip() or 'NAME'
         text = hl.destination(nm, bool(add.Checked), parent.Text.strip() or OUT_LAYER, folder_of(nm),
                               os.path.expanduser('~'), saves())
         if st['oversize']:
             text += ' ' + st['oversize']['say']
-        dest.Text = label_text(text)
+        message(text)                                      # an error stays until a choice changes
 
-    def fit(win, width=None):
-        screen = (win.Screen if win.Loaded else None) or getattr(Rhino.UI.RhinoEtoApp.MainWindow, 'Screen', None)
+    def fit(win):
+        screen = getattr(Rhino.UI.RhinoEtoApp.MainWindow, 'Screen', None)
         area = (screen or forms.Screen.PrimaryScreen).WorkingArea
-        win.MinimumSize = drawing.Size(int(min(hl.MIN_WINDOW[0], area.Width)),
-                                       int(min(hl.MIN_WINDOW[1], area.Height)))
-        px = win.Padding.Left + win.Padding.Right
-        py = win.Padding.Top + win.Padding.Bottom
-        s = win.Content.GetPreferredSize(drawing.SizeF(float(width - px) if width is not None else float('inf'),
-                                                       float('inf')))
-        w, h = hl.fit_window(width if width is not None else int(math.ceil(s.Width)) + px,
-                             int(math.ceil(s.Height)) + py, area.Width, area.Height)
+        frame = (16, 40) if os.name == 'nt' else (0, 28)
+        w, h = hl.fit_window(*hl.DEFAULT_WINDOW, area.Width, area.Height, frame)
+        win.MinimumSize = drawing.Size(int(min(w, hl.MIN_WINDOW[0])) + frame[0],
+                                       int(min(h, hl.MIN_WINDOW[1])) + frame[1])
         win.ClientSize = drawing.Size(int(w), int(h))
+
+    def paint_help():
+        control = st.get('hover') or st.get('focus') or st.get('changed')
+        text = control.ToolTip.partition('\n')[0] if control is not None else hl.HELP['idle']
+        dest.Text = label_text(text)
+        dest.ToolTip = text
+
+    def help_for(key, control, changed=None):
+        tip = hl.HELP[key]
+        if isinstance(tip, str) and not control.ToolTip:
+            control.ToolTip = tip
+
+        def enter(kind):
+            def show(*_):
+                if kind == 'changed' and (st.get('refilling') or st.get('filling_cut')):
+                    return
+                if kind != 'changed' and st.get('changed') != control:
+                    st.pop('changed', None)
+                st[kind] = control
+                paint_help()
+            return show
+
+        def leave(kind):
+            def clear(*_):
+                if st.get(kind) == control:
+                    st.pop(kind)
+                if st.get('changed') == control:
+                    st.pop('changed')
+                paint_help()
+            return clear
+
+        control.MouseEnter += enter('hover')
+        control.MouseLeave += leave('hover')
+        control.GotFocus += enter('focus')
+        control.LostFocus += leave('focus')
+        if changed:
+            getattr(control, changed).__iadd__(enter('changed'))
+
+    def update_more(*_):
+        mode = tree_keys[layer_tree.SelectedIndex]
+        layer_tree.ToolTip = hl.HELP['layer_tree'][mode]
+        if more_exp is not None:
+            more_exp.heading(hl.more_header(bool(only_within.Checked) and st['req'] is None,
+                                            float(reach.Value), unit, mode, bool(colours.Checked)))
+        paint_help()
 
     def show_save(*_):
         vis = bool(saves()) and not st['path']
         if save_label.Visible != vis:
             save_label.Visible = save_row.Visible = vis
-            win = st.get('form') or dlg
-            if win.Loaded:
-                fit(win, win.ClientSize.Width)
+            if left_scroll.Loaded:
+                left_scroll.UpdateScrollSizes()
         say_dest()
 
     def refresh(*_):
@@ -2550,11 +2613,10 @@ def dialog(doc, vp):
         only_within.Enabled = st['req'] is None
         reach.Enabled = st['req'] is None and bool(only_within.Checked)
         mode = wkeys[weights.SelectedIndex]
-        weights_say.Text = hl.WEIGHTS_SAY[mode]
         depth.Enabled = mode != 'single'
-        depth_say.Text = ('One weight per role draws every line of a role at one weight, so lines are not lighter '
-                          'with distance.' if mode == 'single' else
-                          'Lines further past the section, or further back without one, are drawn a step lighter.')
+        depth.ToolTip = hl.HELP['depth' if depth.Enabled else 'depth_single']
+        weights.ToolTip = hl.HELP['weights'][mode] + ('' if depth.Enabled else ' ' + hl.HELP['depth_off'])
+        update_more()
         st['oversize'] = None
         for k, b_ in save_boxes:
             if k in ('ai', 'svg'):
@@ -2565,7 +2627,7 @@ def dialog(doc, vp):
         b = build()
         st['built'] = b
         if isinstance(b, str):
-            size.Text, cut_text.Text = label_text(b), ''
+            size.Text, cut_text.Text = '', ''
             cut.Enabled = False
             show_save()
             return
@@ -2646,13 +2708,14 @@ def dialog(doc, vp):
             if not req.get('groups'):
                 raise ValueError('it names no groups')
         except Exception as e:
-            msg.Text = label_text('Cannot read %s: %s' % (os.path.basename(path), e))
+            message('Cannot read %s: %s' % (os.path.basename(path), e))
             return False
         st['refilling'] = True
         try:
             st['req'], st['path'] = req, path
             fill_rows()
             req_text.Text = label_text(path)
+            adv_exp.Expanded = True
             depth.Checked = bool(req.get('depth_bands_share') or req.get('depth_bands_m'))
             merge.Checked = bool(req.get('simplify_doubles'))
             hidden.Checked = bool(req.get('show_hidden'))
@@ -2698,7 +2761,7 @@ def dialog(doc, vp):
         import System
         b = build()
         if isinstance(b, str):
-            msg.Text = label_text(b)
+            message(b)
             return
         sd = forms.SaveFileDialog()
         sd.Title = 'Save the request'
@@ -2711,7 +2774,7 @@ def dialog(doc, vp):
         path = sd.FileName if sd.FileName.endswith('.json') else sd.FileName + '.json'
         with open(path, 'w') as fh:
             json.dump(dict(b, out='hidden-lines'), fh, indent=1)
-        msg.Text = label_text('Saved %s' % path)
+        message('Saved %s' % path)
 
     def on_forget(*_):
         """the roles HL kept on the layers and the dialog's last choices taken out of the model, once confirmed; the
@@ -2720,7 +2783,7 @@ def dialog(doc, vp):
         entries = list(doc.Strings.GetEntryNames(SECTION))
         r = hl.removal(len(held), bool(entries))
         if not r:
-            msg.Text = 'This model holds no HL settings.'
+            message('This model holds no HL settings.')
             return
         if globals().get('HL_TEST'):
             st['asked'] = r[0]
@@ -2733,20 +2796,20 @@ def dialog(doc, vp):
         last.clear()                                   # so a Draw from this dialog keeps only its own choices
         st['chosen'] = {}
         on_what()
-        msg.Text = label_text(r[1])
+        message(r[1])
 
     def on_draw(*_):
         bad = hl.name_problem(name.Text.strip())
         if bad:
-            msg.Text = label_text(bad)
+            message(bad)
             return
         if not re.match(r'^[^:]+(::[^:]+)*$', parent.Text.strip()):
-            msg.Text = 'The layer to add it under is a layer path, its levels joined by ::.'
+            message('The layer to add it under is a layer path, its levels joined by ::.')
             return
         refresh_role()
         refresh()
         if isinstance(st['built'], str):
-            msg.Text = label_text(st['built'])
+            message(st['built'])
             return
         fr = st['built']['frame']
         if hl.frame_problem(fr['w_pt'], fr['h_pt']):            # one stray object far off makes a sheet of kilometres
@@ -2759,19 +2822,19 @@ def dialog(doc, vp):
                 doc.Objects.Select(i, True)
             doc.Views.Redraw()
             if far or st['oversize'] is None:
-                msg.Text = label_text(hl.frame_problem(fr['w_pt'], fr['h_pt'], len(far), st['built'].get('scale')))
+                message(hl.frame_problem(fr['w_pt'], fr['h_pt'], len(far), st['built'].get('scale')))
                 return
             st['built'] = build(st['oversize']['working'])
             if isinstance(st['built'], str):
-                msg.Text = label_text(st['built'])
+                message(st['built'])
                 return
         if not (add.Checked or saves() or check.Checked):
-            msg.Text = 'Tick Add the drawing to this model, or a file under Also save: as it is, Draw makes nothing.'
+            message('Tick Add the drawing to this model, or a file under Also save: as it is, Draw makes nothing.')
             return
         folder = folder_of(name.Text.strip())
         too_long = hl.long_path(folder, name.Text.strip()) if os.name == 'nt' and saves() else None
         if too_long:
-            msg.Text = label_text(too_long)
+            message(too_long)
             return
         try:                                           # a drive that is not mounted, or a folder not to write in
             if saves() and not os.path.isdir(folder):
@@ -2781,7 +2844,7 @@ def dialog(doc, vp):
                 open(probe, 'w').close()
                 os.remove(probe)
         except OSError as e:
-            msg.Text = label_text(hl.folder_problem(folder, e))
+            message(hl.folder_problem(folder, e))
             return
         if not st['req'] and what.SelectedIndex == 1 and st['n'] > hl.BIG:
             ask = 'Nothing is selected: draw everything shown, %s? A drawing this size can take many minutes.' % (
@@ -2820,7 +2883,7 @@ def dialog(doc, vp):
                    'restart Rhino.')
         upd.Visible = False
         name_ = label('HL %s' % ver if ver else 'HL, from the kit')
-        name_.Font, name_.TextColor = small, drawing.SystemColors.DisabledText
+        name_.Font, name_.TextColor = small, muted
         f_ = forms.StackLayout()                      # kept on one baseline when the window leaves the row spare height
         f_.Orientation, f_.Spacing, f_.VerticalContentAlignment = (forms.Orientation.Horizontal, 14,
                                                                    forms.VerticalAlignment.Bottom)
@@ -2912,12 +2975,59 @@ def dialog(doc, vp):
     cut.SelectedIndexChanged += refresh
     grid.CellEdited += on_edit
     if os.name == 'nt':
-        from System.Windows.Controls import DataGridEditAction, DataGridEditingUnit, ItemsControl
-        from System.Windows.Input import InputManager, Keyboard, Key, Mouse, MouseDevice
+        from System.Windows.Controls import DataGridCell, DataGridEditAction, DataGridEditingUnit, ItemsControl
+        from System.Windows.Input import InputManager, Keyboard, Key, Mouse, MouseButton, MouseDevice
+        from System.Windows.Markup import XamlReader
+        from System.Windows.Media import Visual, VisualTreeHelper
 
         native_grid = grid.ControlObject
+        native_grid.Columns[2].ElementStyle = XamlReader.Parse("""
+            <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="ComboBox">
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="IsHitTestVisible" Value="False"/>
+                <Setter Property="IsSynchronizedWithCurrentItem" Value="False"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ComboBox">
+                            <DockPanel Margin="1">
+                                <TextBlock DockPanel.Dock="Right" Text="▾" Margin="4,0" VerticalAlignment="Center"/>
+                                <ContentPresenter Content="{TemplateBinding SelectionBoxItem}"
+                                    ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                    ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                            </DockPanel>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>""")
         editor = None
+        mouse_open = None  # none for keyboard edits; true until the opening mouse release
         opened_at = -1
+
+        def ignore_opening_release(sender, e):
+            nonlocal mouse_open
+            event = e.StagingItem.Input
+            if event.RoutedEvent == Mouse.PreviewMouseUpEvent and event.ChangedButton == MouseButton.Left:
+                sender.PreProcessInput -= ignore_opening_release
+                mouse_open = False
+                e.Cancel()
+
+        def open_role_on_press(sender, e):
+            nonlocal mouse_open
+            if not sender.IsEnabled or sender.IsReadOnly or (editor is not None and editor.IsDropDownOpen):
+                return
+            cell = e.OriginalSource
+            while isinstance(cell, Visual) and not isinstance(cell, DataGridCell):
+                cell = VisualTreeHelper.GetParent(cell)
+            if not isinstance(cell, DataGridCell) or cell.Column != sender.Columns[2] or cell.IsEditing:
+                return
+            cell.Focus()
+            sender.SelectedItem = sender.CurrentItem
+            if sender.BeginEdit():
+                e.Handled = True
+                mouse_open = True
+                InputManager.Current.PreProcessInput += ignore_opening_release
+                editor.IsDropDownOpen = True
 
         def role_popup_opened(combo, e):
             nonlocal opened_at
@@ -2932,14 +3042,18 @@ def dialog(doc, vp):
 
         def role_popup_closed(combo, e):
             dlg.AbortButton = cancel
-            if combo.SelectedIndex == opened_at:
+            picked = combo.SelectedIndex != opened_at
+            if not picked and mouse_open is None:
                 return
 
-            def commit():
+            def end_edit():
                 if combo == editor and not combo.IsDropDownOpen:
-                    native_grid.CommitEdit(DataGridEditingUnit.Row, True)
+                    if picked:
+                        native_grid.CommitEdit(DataGridEditingUnit.Row, True)
+                    else:
+                        native_grid.CancelEdit(DataGridEditingUnit.Row)
 
-            native_grid.Dispatcher.BeginInvoke(System.Action(commit))
+            native_grid.Dispatcher.BeginInvoke(System.Action(end_edit))
 
         def watch_role_popup(sender, e):
             nonlocal editor
@@ -2949,14 +3063,16 @@ def dialog(doc, vp):
             editor.PreviewMouseLeftButtonUp += role_popup_mouse_up
 
         def commit_popup_pick(sender, e):
-            nonlocal editor
+            nonlocal editor, mouse_open
             # eto's wpf grid can commit on mouse-up or enter before the open combo selects its item
             combo = e.EditingElement
             combo.DropDownOpened -= role_popup_opened
             combo.DropDownClosed -= role_popup_closed
             combo.PreviewMouseLeftButtonUp -= role_popup_mouse_up
             dlg.AbortButton = cancel
-            editor = None
+            if mouse_open:
+                InputManager.Current.PreProcessInput -= ignore_opening_release
+            editor = mouse_open = None
             if e.EditAction != DataGridEditAction.Commit or not combo.IsDropDownOpen:
                 return
             if isinstance(InputManager.Current.MostRecentInputDevice, MouseDevice):
@@ -2969,6 +3085,7 @@ def dialog(doc, vp):
             if item is not None:
                 combo.SelectedItem = item.Content
 
+        native_grid.PreviewMouseLeftButtonDown += open_role_on_press
         native_grid.PreparingCellForEdit += watch_role_popup
         native_grid.CellEditEnding += commit_popup_pick
     req_open.Click += on_open
@@ -2978,96 +3095,135 @@ def dialog(doc, vp):
     go.Click += on_draw
     cancel.Click += lambda s, e: close(False)
     dlg.DefaultButton, dlg.AbortButton = go, cancel
+    sb = table(row(*(b_ for _, b_ in save_boxes), None, stretch=len(save_boxes)), spacing=(10, 0))
+    top = table(row(label('Objects'), what, stretch=1),
+                row(None, count_text, stretch=1),
+                row(label('View'), view, stretch=1),
+                row(label('Scale 1:'), table(row(scale, None, stretch=1)), stretch=1),
+                row(None, size, stretch=1),
+                row(label('Name'), name, stretch=1),
+                row(label('Draw as cut'), cut, stretch=1),
+                row(None, cut_text, stretch=1),
+                row(label('Line weights'), weights, stretch=1),
+                row(None, depth, stretch=1),
+                row(None, merge, stretch=1),
+                row(None, hidden, stretch=1),
+                row(None, add, stretch=1),
+                row(label('Also save'), sb, stretch=1),
+                row(save_label, save_row, stretch=1), spacing=(8, 4))
+    reach_row = table(row(only_within, reach, label(unit), None, stretch=3), spacing=(6, 0))
+    more = table(row(reach_row),
+                 row(table(row(label('Layers in the model'), layer_tree, stretch=1))),
+                 row(colours))
+    rb = table(row(req_open, req_clear, req_save, None, stretch=3), spacing=(6, 0))
+    adv = table(row(req_text), row(rb), row(check),
+                row(table(row(label('Add it under layer'), parent, stretch=1))),
+                row(updates), row(table(row(forget, None, stretch=1))))
+    more.Padding = adv.Padding = drawing.Padding(16, 2, 0, 4)
+
+    def resize_scroll(*_):
+        if left_scroll.Loaded:
+            left_scroll.UpdateScrollSizes()
+
+    class Fold:
+        def __init__(self, title, content, summary=None):
+            self.title, self.content, self.summary = title, content, summary
+            self.button = forms.LinkButton()
+            self.button.Click += self.toggle
+            header = self.button if summary is None else table(row(self.button, summary, stretch=1), spacing=(4, 0))
+            self.control = table(row(header), row(content), spacing=(0, 0))
+            self.content.Visible = False
+            self.heading(title)
+
+        @property
+        def Expanded(self):
+            return self.content.Visible
+
+        @Expanded.setter
+        def Expanded(self, expanded):
+            self.content.Visible = expanded
+            if self.summary is not None:
+                update_more()
+            else:
+                self.heading(self.title)
+            resize_scroll()
+
+        def toggle(self, *_):
+            self.Expanded = not self.Expanded
+
+        def heading(self, text):
+            title, colon, details = text.partition(': ')
+            if self.summary is not None:
+                self.summary.Text = details if not self.Expanded else ''
+                self.summary.Visible = bool(self.summary.Text)
+            self.button.Text = ('▾ ' if self.Expanded else '▸ ') + title + (':' if colon and not self.Expanded else '')
+
+    # a wrapping label asks cocoa for its text on one line, so each gets the width the pane leaves it
+    says = (count_text, size, cut_text)
+    for x in says + (req_text,):
+        x.Width = 1
+    pane_width = max(lay.GetPreferredSize(unlimited).Width for lay in (top, more, adv))
+    left_scroll.Width = max(355, int(math.ceil(pane_width)) + 17)
+    inner = left_scroll.Width - 17
+    heads = max(label(t_).GetPreferredSize(unlimited).Width
+                for t_ in ('Objects', 'Scale 1:', 'Draw as cut', 'Line weights', 'Also save', 'Save files in'))
+    for x in says:
+        x.Width = int(inner - 8 - math.ceil(heads))
+    req_text.Width = inner - 16
+    more_title = label(wrap=True)
+    more_exp, adv_exp = Fold('More options', more, more_title), Fold('Advanced', adv)
+    link = forms.LinkButton()
+    link.Text = '▸ More options:'
+    more_title.Width = int(inner - 4 - math.ceil(link.GetPreferredSize(unlimited).Width))
+    left_scroll.Content = table(row(top), row(more_exp.control), row(adv_exp.control), row(None, grow=True))
+    update_more()
+    layer_tree.SelectedIndexChanged += update_more
+    colours.CheckedChanged += update_more
+
+    head = table(row(label('Layers in this drawing', left=True), subs), spacing=(6, 0))
+    head.Padding = drawing.Padding(0, 0, 0, 6)
+    note = table(row(grid_note))
+    note.Padding = drawing.Padding(0, 6, 0, 0)
+    right = table(row(head), row(grid, grow=True), row(unknown), row(note), spacing=(0, 0))
+    body = table(row(left_scroll, right, stretch=1, grow=True), spacing=(14, 0))
+    pair = table(row(table(row(cancel, go, stretch=-1), spacing=(8, 0))), row(None, grow=True), spacing=(0, 0))
+    buttons = table(row(msg, pair), spacing=(8, 0))
+    lay = table(row(body, grow=True), row(dest), row(buttons), row(footer()), spacing=(0, 6))
+    dlg.Content = lay
+
+    def show_destination(win, _):
+        def after_focus():
+            st.pop('focus', None)
+            paint_help()
+            width, height = win.Size.Width - win.ClientSize.Width, win.Size.Height - win.ClientSize.Height
+            area = (win.Screen or forms.Screen.PrimaryScreen).WorkingArea
+            win.MinimumSize = drawing.Size(int(min(area.Width, hl.MIN_WINDOW[0] + width)),
+                                           int(min(area.Height, hl.MIN_WINDOW[1] + height)))
+        forms.Application.Instance.AsyncInvoke(System.Action(after_focus))
+
+    dlg.Shown += show_destination
+    for key, control, event in (
+            ('what', what, None), ('view', view, None), ('scale', scale, None), ('name', name, None), ('cut', cut, None),
+            ('weights', weights, 'SelectedIndexChanged'), ('depth', depth, 'CheckedChanged'),
+            ('merge', merge, 'CheckedChanged'), ('hidden', hidden, 'CheckedChanged'), ('add', add, 'CheckedChanged'),
+            ('out_box', out_box, None), ('out_pick', out_pick, None),
+            ('only_within', only_within, 'CheckedChanged'), ('reach', reach, None),
+            ('layer_tree', layer_tree, 'SelectedIndexChanged'), ('colours', colours, 'CheckedChanged'),
+            ('subs', subs, 'CheckedChanged'), ('more_exp', more_exp.button, None),
+            ('adv_exp', adv_exp.button, None), ('req_open', req_open, None), ('req_clear', req_clear, None),
+            ('req_save', req_save, None), ('check', check, 'CheckedChanged'), ('parent', parent, None),
+            ('updates', updates, 'CheckedChanged'), ('forget', forget, None), ('go', go, None), ('cancel', cancel, None)):
+        help_for(key, control, event)
+    for key, box in save_boxes:
+        help_for(key, box, 'CheckedChanged')
+    help_for('grid', grid)
+    grid.ToolTip += '\n' + '\n'.join('%s: %s' % (lab, say) for _, lab, say, _ in hl.ROLES)
     if last.get('request') and os.path.exists(last['request']):
         load(last['request'])
-
-    top = forms.DynamicLayout()
-    top.Spacing = drawing.Size(8, 8)
-    top.AddRow(label('Objects'), what)
-    top.AddRow(label(''), count_text)
-    reach_row = forms.DynamicLayout()
-    reach_row.Spacing = drawing.Size(6, 0)
-    reach_row.AddRow(only_within, reach, label(unit), None)
-    top.AddRow(label(''), reach_row)
-    top.AddRow(label(''), reach_say)
-    top.AddRow(label('View'), view)
-    top.AddRow(label('Scale 1:'), scale)
-    top.AddRow(label('Name'), name)
-    top.AddRow(label(''), size)
-    top.AddRow(label('Section'), cut_text)
-    top.AddRow(label('Draw as cut'), cut)
-    top.AddRow(label('Line weights'), weights)
-    top.AddRow(label(''), weights_say)
-    top.AddRow(label(''), depth)
-    top.AddRow(label(''), depth_say)
-    top.AddRow(label(''), merge)
-    top.AddRow(label(''), merge_say)
-    top.AddRow(label(''), hidden)
-    top.AddRow(label(''), hidden_say)
-    top.AddRow(label('Layers in the model'), layer_tree)
-    top.AddRow(label(''), tree_say)
-    top.AddRow(label(''), colours)
-    top.AddRow(label(''), colours_say)
-    top.AddRow(label(''), add)
-    sb = forms.DynamicLayout()
-    sb.Spacing = drawing.Size(14, 0)
-    sb.AddRow(*([b_ for _, b_ in save_boxes] + [None]))
-    top.AddRow(label('Also save'), sb)
-    top.AddRow(save_label, save_row)
-    show_save()
-    adv = forms.DynamicLayout()
-    adv.Spacing = drawing.Size(6, 6)
-    adv.AddRow(req_text)
-    rb = forms.DynamicLayout()
-    rb.Spacing = drawing.Size(6, 6)
-    rb.AddRow(req_open, req_clear, req_save, None)
-    adv.AddRow(rb)
-    adv.AddRow(check)
-    adv.AddRow(updates)
-    lay_row = forms.DynamicLayout()
-    lay_row.Spacing = drawing.Size(6, 6)
-    lay_row.AddRow(label('Add it under layer'), parent)
-    adv.AddRow(lay_row)
-    fb = forms.DynamicLayout()
-    fb.AddRow(forget, None)
-    adv.AddRow(fb)
-    box = forms.GroupBox()
-    box.Text = 'Advanced'
-    box.Padding = drawing.Padding(6)
-    box.Content = adv
-    left = forms.DynamicLayout()                 # the box in a row of its own, so the labels stay narrow
-    left.Spacing = drawing.Size(8, 8)
-    left.AddRow(top)
-    left.AddRow(box)
-    left.AddRow(None)
-    right = forms.DynamicLayout()
-    right.Spacing = drawing.Size(6, 6)
-    head = forms.DynamicLayout()
-    head.AddRow(label('Layers in this drawing', left=True), None, subs)
-    right.AddRow(head)
-    right.AddRow(grid)
-    right.AddRow(unknown)
-    right.AddRow(grid_note)
-    cols = forms.DynamicLayout()
-    cols.Spacing = drawing.Size(16, 8)
-    cols.AddRow(left, right)
-    scroll = forms.Scrollable()
-    import System
-    scroll.Border = System.Enum.Parse(forms.BorderType, 'None')   # rhino 8's python has no attribute for a member named None
-    scroll.ExpandContentWidth = True
-    scroll.ExpandContentHeight = False
-    scroll.Content = cols
-    row = forms.DynamicLayout()
-    row.Spacing = drawing.Size(8, 8)
-    row.AddRow(msg, None, cancel, go)
-    lay = forms.DynamicLayout()                  # each row its own cell, so the bottom lines set no column's width
-    lay.Spacing = drawing.Size(8, 8)
-    lay.Add(scroll, True, True)
-    lay.AddRow(dest)
-    lay.AddRow(row)
-    lay.AddRow(footer())
-    dlg.Content = lay
+        st.pop('changed', None)
+    paint_help()
     fit(dlg)
+
     def finish():
         """the choices once Draw closed the dialog, the last of them and the layers' roles kept in the model"""
         req = st['built']
@@ -3108,8 +3264,8 @@ def dialog(doc, vp):
         sc.sticky['kit.hl.test'] = dict(dlg=dlg, st=st, what=what, view=view, scale=scale, name=name, cut=cut,
                                         grid=grid, add=add, check=check, size=size, cut_text=cut_text, msg=msg,
                                         subs=subs, weights=weights, parent=parent, out_box=out_box, count=count_text,
-                                        depth=depth, merge=merge, dest=dest, weights_say=weights_say, unknown=unknown,
-                                        layer_tree=layer_tree, tree_say=tree_say, colours=colours, colours_say=colours_say,
+                                        depth=depth, merge=merge, dest=dest, unknown=unknown, more_exp=more_exp,
+                                        adv_exp=adv_exp, layer_tree=layer_tree, colours=colours,
                                         only_within=only_within, reach=reach,
                                         updates=updates, forget=forget, on_forget=on_forget, hidden=hidden,
                                         save_boxes=save_boxes, save_label=save_label, show_save=show_save,
@@ -3120,6 +3276,7 @@ def dialog(doc, vp):
         f.MinimumSize, f.ClientSize = dlg.MinimumSize, dlg.ClientSize
         dlg.Dispose()
         f.Owner = Rhino.UI.RhinoEtoApp.MainWindow
+        f.Shown += show_destination
         f.Show()
         return None
     if not dlg.ShowModal(Rhino.UI.RhinoEtoApp.MainWindow):
@@ -3315,19 +3472,21 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
     f.Title = title
     f.Padding = drawing.Padding(12)
     f.Resizable = True
+    f.MinimumSize = drawing.Size(460, 280 if rows else 130)
     f.Owner = Rhino.UI.RhinoEtoApp.MainWindow
     text = forms.Label()
     text.Text = label_text(summary)
     text.Wrap = forms.WrapMode.Word
     text.TextAlignment = forms.TextAlignment.Left
-    text.Width = 640
     grid = forms.GridView()
-    grid.Size = drawing.Size(640, 240)
     grid.AllowMultipleSelection = True
     for i, (head, w) in enumerate((('Problem', 220), ('Layer', 220), ('Where', 180))):
         c = forms.GridColumn()
         c.HeaderText = head
         c.Width = w
+        if i == 1:
+            c.MinWidth = 100
+            c.Expand = True
         c.DataCell = forms.TextBoxCell(i)
         grid.Columns.Add(c)
     where_ = hl_module().where
@@ -3335,7 +3494,6 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
     detail = forms.Label()
     detail.Wrap = forms.WrapMode.Word
     detail.TextAlignment = forms.TextAlignment.Left
-    detail.Size = drawing.Size(640, 96)
     detail.Text = 'Choose a row to select its objects and read its fix.' if rows else ''
 
     def pick(ids, zoom=True):
@@ -3395,6 +3553,9 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
     show.Text = 'Open the folder'
     show.Enabled = bool(folder) and os.path.isdir(folder)
     see.Text = 'Open the log'
+    if os.name == 'nt':
+        from System.Windows import Thickness
+        show.ControlObject.Padding = see.ControlObject.Padding = Thickness(6, 2, 6, 2)
     close.Text = 'Close'
     every.Click += lambda s, e: pick([i for r in rows for i in r['objects']], zoom=False)
 
@@ -3412,15 +3573,23 @@ def results(doc, title, summary, rows, folder, where=None, log=None):
     f.Closed += lambda s, e: sc.sticky.pop(RESULTS, None)
     lay = forms.DynamicLayout()
     lay.Spacing = drawing.Size(8, 8)
-    lay.AddRow(text)
+    lay.Add(text, True)
     if rows:
-        lay.AddRow(grid)
-        lay.AddRow(detail)
+        lay.Add(grid, True, True)
+        lay.Add(detail, True)
+    else:
+        lay.Add(None, True, True)
     row = forms.DynamicLayout()
     row.Spacing = drawing.Size(8, 8)
-    row.AddRow(every if rows else None, show, see if log else None, None, close)
+    row.AddRow(*([every] if rows else []) + [show] + ([see] if log else []) + [None, close])
     lay.AddRow(row)
     f.Content = lay
+    high = 440
+    if not rows:                                       # as tall as the text at the opening width, its buttons under it
+        text.Width = 640
+        high = int(min(600, math.ceil(text.GetPreferredSize(drawing.SizeF(640, float('inf'))).Height) + 80))
+        text.Width = -1
+    f.ClientSize = drawing.Size(664, high)
     sc.sticky[RESULTS] = f
     f.Show()
     return f

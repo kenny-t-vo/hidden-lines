@@ -64,11 +64,13 @@ On Windows, nothing needs unblocking either. A package downloaded in a browser l
    - **Section** from one of the model's clipping planes, looking at the side it keeps.
 4. Set the **Scale** you print at, for example 100 for 1:100, and a **Name**. The scale sets the line weights and the size on paper of the SVG and Illustrator files; the drawing HL adds to Rhino, and its DXF, are at the model's true size whatever the scale. A sheet past 5.8 m, with no object far from the rest making it so, is drawn as at the largest standard scale that fits A0, with that scale's line weights and no Illustrator or SVG file.
 5. Check the list of layers on the right. Each layer draws in a role. The Why column says how HL chose it; change any that are wrong (see Layer roles below). When HL does not recognise some of the names, an orange line under the list says so: those layers draw as Building until you set their role. The orange line also lists layers that hold solids but are left out because a name such as Plans or Make2D suggests linework; change their roles under **Draws as** if they should be drawn.
-6. Check **Line weights** and the three boxes under it (see Line weights below). A grey line under each says what it does.
+6. Check **Line weights** and the three boxes under it (see Line weights below). Point at a control or move to it with Tab to read what it does below the layer list.
 7. To have the drawing as a file too, tick it under **Also save**: Illustrator (.ai), SVG or DXF, any or none. **Save files in** appears once one is ticked.
-8. Click **Draw**. The line above it says where the drawing goes.
+8. Click **Draw**. The sentence beside it says where the drawing goes.
 
-Under **Objects**, tick **Only within** and set a distance in the model's units to leave out objects wholly beyond it. In perspective, distance is measured from the camera to the nearest point of each object's bounding box. In a parallel view, it is measured along the view direction from the section plane, or from the front of the objects drawn when there is no section. A left-out object is neither drawn nor hides anything. A standard or section view's sheet fits round the objects kept. The option is off by default and is unavailable when drawing from a request file.
+Open **More options** to find **Only within**, **Layers in the model** and **Colours from the model**. The closed heading lists any of these that are set away from their defaults.
+
+Tick **Only within** and set a distance in the model's units to leave out objects wholly beyond it. In perspective, distance is measured from the camera to the nearest point of each object's bounding box. In a parallel view, it is measured along the view direction from the section plane, or from the front of the objects drawn when there is no section. A left-out object is neither drawn nor hides anything. A standard or section view's sheet fits round the objects kept. The option is off by default and is unavailable when drawing from a request file.
 
 The drawing is added to the model under the layer `HL::NAME`, at the model's true size, its lower left corner at the world origin. Nothing else is saved unless you tick it under Also save. The files you tick go beside your model in a folder named `<model> HL`, one folder a drawing, with the run's `hl.log`: `NAME.ai` for Illustrator, `NAME.svg` for a browser or Inkscape, `NAME.dxf` for AutoCAD. A model you have not saved yet has them saved in Documents, in a folder named HL. HL remembers the ticks, in the model and for your next model.
 
@@ -114,7 +116,7 @@ The frame fits the building, with a margin; the ground is cut off at the frame.
 
 - To change a layer's role, choose another under **Draws as**. Point at the list to read what each role does.
 - The list shows top-level layers, and a sublayer takes its parent's role unless HL has a choice or a guess for the sublayer's own name. Under a layer you set to Context, Ground, See-through, Lines on the ground or Hides, a sublayer's name can make it another of those or leave it out, but not Building, Building detail, Furniture or Texture: Walls under a layer set to Context draw as context. The same rule applies under names such as Context and Neighbours. Tick **Show sublayers** to set a sublayer on its own.
-- The Why column says how a layer got its role: set by you, set by you in another model, its name, its parent, or not a name HL knows, which draws as Building.
+- The Why column says how a layer got its role: set by you, set by you in another model, its name, its parent, or not a name HL knows, which draws as Building. An empty top layer with no role set shows the role of its sublayers if they all draw alike. Why reads **its sublayers**.
 - If you haven't set a role, HL guesses from any choice it remembers for that name, then from the name itself. Names such as Plans, Section, Axo, Make2D, Layout and Reference still leave out sublayers even if a remembered choice makes the parent draw. Set the parent's role in this model to override its name. Base means Ground on its own or in Site Base, Model Base or Terrain Base; Base Slab draws as Building.
 - The roles you set are saved in the model, so the next HL opens with them.
 - HL leaves out what Make2D drew, known by its layers (`Visible::Curves` and the like), whatever the layer above them is called. Make2D copies a layer's role onto its drawing, so HL ignores roles kept on those copies: one you set there lasts for that drawing only. To keep drawing them, set the role of the layer above.
@@ -136,7 +138,7 @@ Three boxes under it change the lines further:
 
 ## Your drawing's layers
 
-Each drawing comes in under `HL` on a layer of its own name; turn that off to hide the whole drawing. **Layers in the model** opens on **By role (recommended)**. Under the drawing are the same layers its Illustrator file has, in the order Illustrator lists them, from the top. They come in folded:
+Each drawing comes in under `HL` on a layer of its own name; turn that off to hide the whole drawing. **Layers in the model**, under **More options**, opens on **By role (recommended)**. Under the drawing are the same layers its Illustrator file has, in the order Illustrator lists them, from the top. They come in folded:
 - **CUT**: what a section cuts.
 - **OUTLINE**: the outlines of what the drawing is of.
 - **BEYOND**: what a section shows past the cut.
@@ -173,6 +175,8 @@ Click a row to select those objects in Rhino. The window says what is wrong and 
 ![The results window](docs/images/results-lint.png)
 
 ## Advanced
+
+**Advanced** starts closed and opens when HL loads a request file.
 
 - **Request file**: draws from a saved request (a JSON file) instead of the layers. **Save as...** writes one from the dialog's choices.
 - **Only check the model**: lists the model's problems without drawing.

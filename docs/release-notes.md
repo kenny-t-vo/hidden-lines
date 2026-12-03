@@ -1,26 +1,23 @@
-HL 0.1.8 changes how layers get their roles.
+HL 0.1.9 changes the dialog. The drawings are the same as 0.1.8's.
 
-**Layers left out that hold solids.** HL leaves out layers with names such as Plans, 2D or Make2D, since they usually hold linework. When such a layer holds solids, an orange line under the list now names it with the count, so you can choose its role under **Draws as**.
+**Smaller.** The dialog opens at 980 x 540, about half the area of 0.1.8's, and goes down to 660 x 420 with Cancel and Draw still in view. A larger window gives its room to the list of layers. On Windows, 0.1.8 could open with scroll bars both ways, and a small window pushed Draw and Cancel out of reach.
 
-**What Make2D drew is left out.** Make2D copies a layer's HL role onto the curves it makes, so HL drew those flat curves and said you had set them. It also drew them when the Make2D layer had been renamed. HL now knows Make2D's own layers (`Visible::Curves` and the like) whatever the layer above them is called, and ignores roles kept on the copies. To draw them anyway, set the role of the layer above.
+**One line of help.** The grey lines under the choices are gone. Point at a choice, or move to it with Tab, to read what it does below the list.
 
-**Roles remembered across models.** The roles you pick under **Draws as** become the first guess for layers of the same name in your other models, once you click Draw. The Why column says "set by you in another model". Leave out and Hides are never remembered. The list stays on this computer; the [README](https://github.com/kenny-t-vo/hidden-lines#readme) says how to clear it.
+**More options and Advanced are folded.** **More options** holds Only within, Layers in the model and Colours from the model; while it is closed, its heading names the ones you have changed. **Advanced** opens by itself when a request file is loaded.
 
-**More layer names known.** Names such as Landscape, Paving, Bench, Shelves and Skylight now get a role of their own instead of drawing as Building, and `03CONTEXT` reads as Context. Some names now give another role than in 0.1.7:
+**What Draw will do.** The sentence beside Cancel and Draw says where the drawing goes. When every layer is left out, it says so; before, it still named a layer the drawing would go to.
 
-- Walls, doors, furniture and other parts of a building under a layer named Context, Neighbours, Surrounding or Adjacent draw as context.
-- Road, Sidewalk, Park and Yard are ground.
-- Base is ground on its own or in Site Base, Model Base and Terrain Base; Base Slab draws as Building.
-- Layers named exactly Humans, Cutters, Image, Scale Bar, View Cone, Render Lights, Adiabatic Surfaces, Illuminance or Deleted are left out.
+**The list of layers.** A top layer with nothing of its own shows the role of its sublayers when they all draw alike, and Why reads "its sublayers".
 
-A role you set on a layer in the model still comes first, except on Make2D's copies.
+**On Windows.** Each cell under **Draws as** shows an arrow, and one click opens its list, so changing a role takes two clicks. In 0.1.8 the cells looked like plain text and a change took four. The orange line is darker.
 
-**On Windows.** A role picked with the mouse now updates the Why column, the orange line and the object count at once; in 0.1.7 they stayed as they were until you clicked elsewhere, though Draw kept the pick. Labels show an ampersand in a layer, drawing or file name instead of dropping it.
+**Also.** The grey text is easier to read, on a Mac in dark mode above all. The results window's list grows with the window.
 
 To update from an earlier version, click Update for HiddenLines in the Package Manager and restart Rhino; HL keeps the Python and packages it downloaded and does not ask again. To install it, type `PackageManager` in Rhino, search for **HiddenLines**, click Install, and restart Rhino. Or download the package for your computer from the assets below:
 
-- `hiddenlines-0.1.8-rh8_0-mac.yak`: a Mac, Apple silicon or Intel
-- `hiddenlines-0.1.8-rh8_0-win.yak`: Windows 10 or 11
+- `hiddenlines-0.1.9-rh8_0-mac.yak`: a Mac, Apple silicon or Intel
+- `hiddenlines-0.1.9-rh8_0-win.yak`: Windows 10 or 11
 
 **Mac.** Double-click the file. Rhino opens and installs it without showing a window; its command line says "Successfully installed HiddenLines". Quit Rhino and open it again.
 

@@ -22,8 +22,10 @@ def ensure(cmd, argv):
     uv = shutil.which('uv') or next((p for p in ('/opt/homebrew/bin/uv', '/usr/local/bin/uv',
                                                    os.path.expanduser('~/.local/bin/uv')) if os.path.exists(p)), None)
     if not uv:
+        names = {'pillow' if m == 'PIL' else m for m in missing}
+        install = ' '.join(f'"{p}"' for p in META['python_packages'] if p.split('>=')[0] in names)
         sys.exit(f'{cmd} needs {", ".join(missing)}: install uv (brew install uv) and rerun, '
-                 f'or pip install {" ".join(missing)}')
+                 f'or pip install {install}')
     v = sys.version_info                           # shapely 2.1 needs 3.10; wheels lag the newest Pythons
     py = f'{v.major}.{v.minor}' if (3, 10) <= v < (3, 13) else META['python']
     pkgs = META['python_packages']

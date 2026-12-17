@@ -4,14 +4,14 @@ the Yak package, so the kit goes in whole and HL.py unpacks it), builds it into 
 Rhino 8 running, then packs one Yak package a platform with the uv binaries given for it, so the drawing runs on uv's
 Python 3.12 outside Rhino. Nothing is published by this script.
 
-  python3 rhino/plugin/build.py OUT [--version 0.1.0] [--url URL] [--uv NAME=PATH ...] [--no-build]
+  python3 rhino/plugin/build.py OUT [--version VERSION] [--url URL] [--uv NAME=PATH ...] [--no-build]
 
 NAME is uv-mac-arm64, uv-mac-x64 or uv-win-x64.exe (HL.py's UV), PATH a uv binary from Astral's releases for it.
 The uv-mac binaries go into OUT/yak/hiddenlines-VERSION-rh8-mac.yak, the Windows one into -win.yak; with none, an
 -any.yak whose drawing runs on Rhino's own Python. OUT keeps only yak/: the project (stage/) and rhinocode's build/
 are removed once the packages are packed, each .yak holding the .rhp; --no-build leaves stage/ to look at. The
 publisher is git's user.name and user.email; URL is the page the Package Manager links to."""
-import json, shutil, subprocess, sys, uuid, zipfile
+import json, runpy, shutil, subprocess, sys, uuid, zipfile
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[2]
@@ -57,7 +57,7 @@ def main(argv):
     if not argv or argv[0].startswith('-'):
         sys.exit(__doc__)
     out = Path(argv[0]).expanduser().resolve()
-    version = arg(argv, '--version', '0.1.0')
+    version = arg(argv, '--version', runpy.run_path(str(KIT / 'hiddenlines' / '__init__.py'))['__version__'])
     uvs = dict(argv[i + 1].split('=', 1) for i, x in enumerate(argv) if x == '--uv')
     bad = [n for n, p in uvs.items() if n not in UV_NAMES or not Path(p).is_file()]
     if bad:

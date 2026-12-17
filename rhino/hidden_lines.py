@@ -1411,7 +1411,9 @@ def write(req, st, out, t0):
     if P is not None:
         view.update(camera=[P['cam'].X, P['cam'].Y, P['cam'].Z], focal=P['L'], near=P['near'], shift=P['shift'],
                     lens_mm=P['lens'])
-    scene = dict(version=4, request=os.path.basename(st['path']), model=st['model'], units=st['units'], unit_mm=st['unit_mm'],
+    meshes = hashlib.sha256(st['mesh_v'])
+    meshes.update(st['mesh_f'])
+    scene = dict(version=4, exported=req, mesh_sha256=meshes.hexdigest(), request=os.path.basename(st['path']), model=st['model'], units=st['units'], unit_mm=st['unit_mm'],
                  tolerance=st['tol'], bias=st['tol'] * BIAS, view=view,
                  clip=[dict(origin=[po.X, po.Y, po.Z], normal=[pn.X, pn.Y, pn.Z]) for po, pn in st['planes']],
                  objects=objs, rings=st.get('rings', []), contacts=len(st['contacts']), segments=[dict((k.rstrip('_'), v) for k, v in s.items()) for s in st['segs']],
@@ -1457,7 +1459,7 @@ def main():
     path = os.path.abspath(path)
     req = json.load(open(path))
     budget = float(globals().get('BUDGET', 40.0))
-    key = (path, os.path.getmtime(path), str(doc.RuntimeSerialNumber))
+    key = (path, cache_key(req), str(doc.RuntimeSerialNumber))
     st = sc.sticky.get(KEY)
     if st is None or st.get('key') != key or globals().get('RESET'):
         try:

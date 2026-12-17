@@ -18,6 +18,13 @@ if 'ok' not in globals():
         if not cond:
             fails.append(msg)
 
+scratch = tempfile.TemporaryDirectory(prefix='hl-suite-')
+
+
+def suite_folder(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=scratch.name))
+
+
 def load_hidden_lines(script=None):
     """rhino/hidden_lines.py, or script, run with stand-ins for Rhino's modules, for its parts that need no Rhino: its
     namespace as a module"""
@@ -94,6 +101,23 @@ def power_throttling_tests():
 power_throttling_tests()
 
 
+def pip_tests():
+    import runpy
+    from unittest.mock import patch
+    ensure = runpy.run_path(str(KIT / 'kit.py'))['ensure']
+    with patch('importlib.util.find_spec', return_value=None), patch('shutil.which', return_value=None), \
+            patch('os.path.exists', return_value=False), patch.dict(os.environ, KIT_UV=''):
+        try:
+            ensure('hidden-lines', [])
+        except SystemExit as exc:
+            advice = str(exc).partition('pip install ')[2]
+            return '"pillow>=10"' in advice and 'PIL' not in advice
+    return False
+
+
+ok(pip_tests(), 'hl: pip advice uses distribution names and quotes the version constraints')
+
+
 def kit_dir_tests():
     import os
     from unittest.mock import patch
@@ -112,6 +136,22 @@ def kit_dir_tests():
 
 
 kit_dir_tests()
+
+
+def builder_tests():
+    import runpy
+    from hiddenlines import __version__
+    build = runpy.run_path(str(KIT / 'rhino' / 'plugin' / 'build.py'))
+    with tempfile.TemporaryDirectory() as tmp:
+        for flags, expected in (([], __version__), (['--version', '9.8.7'], '9.8.7')):
+            build['main']([tmp, '--no-build'] + flags)
+            project = json.loads((Path(tmp) / 'stage' / 'HL.rhproj').read_text())
+            if project['identity']['version'] != expected:
+                return False
+    return True
+
+
+ok(builder_tests(), 'hl: staging uses the package version unless explicitly overridden')
 
 
 def older_rhino_tests():
@@ -525,7 +565,7 @@ from shapely.geometry import LineString as HLine_, Point as HPoint_, Polygon as 
 def hl_draw_(scene, edit=None, req=None):
     """a scene drawn in a temporary copy, edit(scene_json) changing its export first and req (a dict) added to its
     request: (drawing, report, svg, dxf, folder)"""
-    td_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / scene / f_, td_ / f_)
     if req:
@@ -540,6 +580,35 @@ def hl_draw_(scene, edit=None, req=None):
     d_.to_svg(td_ / 'out.svg', canvas=(W_, H_), origin=(0.0, H_))
     d_.to_dxf(td_ / 'out.dxf')
     return d_, rep_, td_ / 'out.svg', td_ / 'out.dxf', td_
+
+def export_stamp_tests():
+    view = dict(direction=[0, 0, -1])
+    clip = dict(origin=[0, 0, 0], normal=[0, 0, -1])
+    req = dict(view=view, clip=clip, groups=[dict(id='a', layer='CUT')])
+    scene = dict(version=4, view=view, clip=[clip])
+    for stamped in (False, True):
+        if stamped:
+            scene['exported'] = req
+        hl_.check_export(scene, dict(req, groups=[dict(id='a', layer='CONTEXT')]))
+        for field, value in [('view', dict(direction=[1, 0, 0])), ('clip', dict(clip, origin=[0, 0, 12]))]:
+            try:
+                hl_.check_export(scene, dict(req, **{field: value}))
+            except SystemExit as exc:
+                if field in str(exc) and 'export again' in str(exc):
+                    continue
+            return False
+    for key in ('layers', 'not_layers', 'where', 'exclude', 'keep_user', 'cut', 'hides'):
+        try:
+            hl_.check_export(scene, dict(req, groups=[dict(req['groups'][0], **{key: True})]))
+        except SystemExit as exc:
+            if 'groups' in str(exc):
+                continue
+        return False
+    return True
+
+
+ok(export_stamp_tests(), 'hidden-lines: reject a changed view or section on both legacy and stamped exports')
+
 
 def hl_page_(td, p):
     """a model point on the page, in points from the top-left, y down"""
@@ -558,6 +627,20 @@ def hl_lines_(svg, layers=None):
     data_ = lint.read_svg(svg)
     return HMulti_([[a, b] for p in data_['paths'] for a, b in p.segs
                     if p.stroke != 'none' and (layers is None or p.layer in layers) and p.layer not in ('GROUND',)])
+
+def prepared_tests():
+    from hiddenlines import keep
+    req = dict(view={'direction': [0, 0, -1]}, groups=[dict(id='a', layer='CUT')])
+    data = b'scene', b'mesh'
+    key = keep.key(req, {}, data)
+    role = dict(req, groups=[dict(id='a', layer='CONTEXT')])
+    return (key == keep.key(role, {}, data) and key != keep.key(req, {}, (b'scene', b'other'))
+            and all(key != keep.key(dict(req, groups=[dict(req['groups'][0], **v)]), {}, data)
+                    for v in (dict(layer='TEXTURE'), dict(hides=False), dict(draw=False))))
+
+
+ok(prepared_tests(), 'hidden-lines: a style edit keeps prepared visibility, a new mesh or occluder invalidates it')
+
 
 def hl_drawn_(lines, td, a, b, tol=0.15):
     """the share of the model segment ab that a drawn line runs along, within tol pt"""
@@ -616,6 +699,25 @@ def hl_jitter_(s):
 _, rep_j_, svg_j_, dxf_j_, _ = hl_draw_('tjunction', hl_jitter_)
 ok(not [x for x in lint.check(lint.read_svg(svg_j_), load(svg_j_)) if x[0] == 'error'],
    'hidden-lines: ends jittered by up to 0.4 of the noding grid still meet their lines exactly')
+def any_segment_tests():
+    import numpy as np
+    import shapely
+    rng = np.random.default_rng(601)
+    points = np.r_[rng.uniform(-1, 2, (3000, 2)), np.tile([[0.5, 0.25], [0.5, 0.25000000001]], (64, 1))]
+    for n in (1, 13, 256):
+        lines = rng.random((n, 2, 2))
+        lines[0] = [[0, 0], [1, 0]]
+        segs = hl_.Segs(lines, 1.)
+        ref = np.zeros(len(points), dtype=bool)
+        ref[segs.tree.query(shapely.points(points), predicate='dwithin', distance=0.25)[0]] = True
+        if not np.array_equal(ref, segs.near(points, 0.25)):
+            return False
+    return True
+
+
+ok(any_segment_tests(), 'hidden-lines: stop at the first certain hit and resolve borderline probes in the tree')
+
+
 def hl_pull_(s):
     kf = s['view']['pt_per_unit'] * s['view']['true_factor']
     for seg in s['segments']:
@@ -662,6 +764,16 @@ ok(rep_['classes_pt'].get('seam', 0) > 0 and rep_['classes_pt'].get('base', 0) >
 # coplanar: a terrace on the roof and a gallery on the wall are seen and filled; each tint fills its own ground
 d_, rep_, svg_, dxf_, td_ = hl_out_['coplanar']
 data_ = lint.read_svg(svg_)
+def inner_radius_tests():
+    import numpy as np
+    tree = hl_.Segs([[(0., 0.), (1., 1.)], [(1e9, 0.), (1e9, 1.)]], 1.)
+    q = np.array([[0.45, 0.55], [0.5, 0.5]])
+    return tree.query(q, 0.05)[0].tolist() == [1]
+
+
+ok(inner_radius_tests(), 'hidden-lines: rounding wider than the radius leaves no inner disk')
+
+
 def hl_area_(td, pts):
     return HPoly_([hl_page_(td, p) for p in pts]).area
 fills_ = collections.defaultdict(float)
@@ -989,7 +1101,7 @@ ok(ex_[0].startswith('note 1 (x ') and 'a double: gave way to a heavier line bes
    'note on a bare page; the fates map draws it in its reason\'s group: ' + ' | '.join(ex_)[:400])
 
 # --check: the checks written from review notes, on a page of a heavy cut, two light lines 1 pt apart and a tile
-td_ck_ = Path(tempfile.mkdtemp(prefix='hl-check-'))
+td_ck_ = suite_folder('hl-check-')
 (td_ck_ / 'page.svg').write_text(
     '<svg xmlns="http://www.w3.org/2000/svg" width="100pt" height="100pt" viewBox="0 0 100 100">'
     '<g id="CUT"><path d="M10 10 L90 10" stroke="#000" stroke-width="0.9" fill="none"/></g>'
@@ -1036,6 +1148,23 @@ ok(max(near_cv_) < 0.08,
 # a cut the engine left out: cut-box's ground is a surface, without a ring, and the engine already leaves out its cut under
 # the box (Duplicate of the box's); with all its cut segments taken out of the export, its mesh's edges on the plane draw
 # it again
+def vertex_order_tests():
+    from hiddenlines import idbuf
+    import numpy as np
+    rng = np.random.default_rng(322)
+    a = rng.standard_normal((10000, 3))
+    a[1::2] = a[::2]
+    a[::3, 0], a[1::3, 0] = -0., 0.
+    a[:4, 2] = [1e-310, -1e-310, 1e250, -1e250]
+    for x in (a, rng.integers(-20000, 20000, (9000, 3), dtype=np.int64)):
+        if not np.array_equal(idbuf._vertex_order(x.view(np.uint64), x is a), np.lexsort(x.T[::-1])):
+            return False
+    return idbuf.weld([[1., 2., 3.], [0., 0., 0.], [1., 2., 3.]], 0.01).tolist() == [1, 0, 1]
+
+
+ok(vertex_order_tests(), 'hidden-lines: stable byte ranks of finite coordinates and signed cells')
+
+
 def hl_nocut_(s):
     s['segments'] = [x for x in s['segments'] if not (x.get('cut') is not None and x['o'] == 0)]
 _, rep_nc_, svg_nc_, _, _ = hl_draw_('cut-box', hl_nocut_)
@@ -1049,6 +1178,17 @@ ok(rep_nc_['mesh_cuts']['pieces'] >= 1 and len_cb_.get(('OUTLINE', 'ground open 
 
 # a slab of surfaces closing across a gap: with cut-box's ground on CUT, a band 1 pt thick beside the box drawn as four
 # cut lines of the ground, its last 0.1 pt short of its first, is still closed into a region of the ground's cut
+def half_edge_tests():
+    import numpy as np
+    from hiddenlines import idbuf
+    a, b = np.random.default_rng(939).integers(0, 42, (2, 9000), dtype=np.int64)
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    return np.array_equal(idbuf._edge_order(lo, hi, 50), np.lexsort((hi, lo)))
+
+
+ok(half_edge_tests(), 'hidden-lines: equal half-edges retain triangle order with gaps in the vertex numbers')
+
+
 def hl_band_(s):
     kf_ = s['view']['pt_per_unit'] * s['view']['true_factor']
     A_, B_ = s['rings'][0]['pts'][0], s['rings'][0]['pts'][1]
@@ -1059,7 +1199,7 @@ def hl_band_(s):
     at_ = lambda t, off: (A_[0] + u_[0] * L_ * t + n_[0] * off / kf_, A_[1] + u_[1] * L_ * t + n_[1] * off / kf_)
     for a, b in ((at_(0.3, 3), at_(0.7, 3)), (at_(0.7, 3), at_(0.7, 4)), (at_(0.7, 4), at_(0.3, 4)), (at_(0.3, 4), at_(0.3, 3.1))):
         s['segments'].append(dict(o=0, src='geom', sil='SectionCut', cut=0, pts=[[*a, z_(*a)], [*b, z_(*b)]], sides='OS', scene=False))
-td_bd_ = Path(tempfile.mkdtemp(prefix='hl-band-'))
+td_bd_ = suite_folder('hl-band-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-box' / f_, td_bd_ / f_)
 s_bd_ = json.loads((td_bd_ / 'scene.json').read_text())
@@ -1109,7 +1249,7 @@ ok(set(looks_a_) == {'CONTEXT', 'CONTEXT/ground profiles', 'ABOVE', 'ABOVE/roof 
    "dash (ABOVE's projection 6/3) in a global swatch named for it: " + str(looks_a_))
 
 # joints: cut-rooms' rooms marked joints keep the lines between them, on OUTLINE, inside the one merged cut on CUT
-td_j_ = Path(tempfile.mkdtemp(prefix='hl-'))
+td_j_ = suite_folder('hl-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-rooms' / f_, td_j_ / f_)
 rq_j_ = json.loads((td_j_ / 'request.json').read_text())
@@ -1132,7 +1272,7 @@ ok(not fj_ and rep_j_['cuts']['regions'] == 1 and subs_j_.get(('OUTLINE', 'rooms
 
 def hl_req_(scene, extra):
     """a scene drawn with keys added to its request: (report, folder)"""
-    td_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / scene / f_, td_ / f_)
     rq_ = json.loads((td_ / 'request.json').read_text())
@@ -1142,7 +1282,7 @@ def hl_req_(scene, extra):
 
 # depth bands: the annex 5 m behind cut-rooms' plane keeps its class's weight in the second band, and steps lighter past
 # both edges
-td_b_ = Path(tempfile.mkdtemp(prefix='hl-'))
+td_b_ = suite_folder('hl-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-rooms' / f_, td_b_ / f_)
 rq_b_ = json.loads((td_b_ / 'request.json').read_text())
@@ -1307,7 +1447,7 @@ ok(('CUT', 'rooms cuts thin') not in subs_th_ and subs_th_.get(('CUT', 'rooms cu
 
 # the same request drawn twice gives the same bytes whatever the hash seed: the squashed cut-rooms with its strip lifted
 # clear, so its body has a cut and a thin cut sublayer, drawn by kit.py in three processes
-td_seed_ = Path(tempfile.mkdtemp(prefix='hl-seed-'))
+td_seed_ = suite_folder('hl-seed-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-rooms' / f_, td_seed_ / f_)
 s_seed_ = json.loads((td_seed_ / 'scene.json').read_text())
@@ -1384,6 +1524,51 @@ ok(all(er_.contains(HPoint_(x, y)) for x, y in ((5, -0.5), (5, -3), (3, 0.2), (1
    and not any(er_.contains(HPoint_(x, y)) for x, y in ((11, -3), (5, 0.5), (3, 0.6))),
    'hidden-lines: the earth runs on under a ground slab\'s bottom face and fills a mound on it, and a pit with no line '
    'over it stays open')
+
+def bundle_tests():
+    from hiddenlines import bundle
+    import shapely
+    rng = np.random.default_rng(918)
+    p = np.column_stack((np.full(300, 2.2), rng.uniform(0, 12, 300),
+                         np.full(300, 125.8), rng.uniform(0, 12, 300)))
+    xy = bundle.snap(p, 1.)
+    lines = shapely.linestrings(p.reshape(-1, 2, 2))
+    if shapely.geos_version[:2] == (3, 14):
+        ref = shapely.get_coordinates(shapely.union_all(lines, grid_size=1.))
+        ok(np.array_equal(xy, ref), 'hidden-lines: common-span pixels give the same edges in traversal order')
+    nodes, inv = np.unique(xy, axis=0, return_inverse=True)
+    edges = inv.reshape(-1, 2)
+    tree = shapely.STRtree(lines)
+    order = tree.query(shapely.box(*shapely.total_bounds(lines)))
+    first, all_p = bundle.owners(p, nodes, edges, 1.2, order)
+    for e in range(0, len(edges), 97):
+        a, b = shapely.points(nodes[edges[e]])
+        mask = shapely.dwithin(a, lines[order], 1.2) & shapely.dwithin(b, lines[order], 1.2)
+        if all_p(e) != order[mask].tolist() or first[e] != order[mask][0]:
+            return False
+    return bundle.snap(np.vstack((p, p[0])), 1.) is None
+
+
+ok(bundle_tests(), 'hidden-lines: packed sources retain every refit piece in tree order; tied chords use the general noder')
+
+
+def source_winner_tests():
+    rng = np.random.default_rng(43)
+    counts = np.r_[1, 2, 3, 1000, rng.integers(1, 60, 100)]
+    start = counts.cumsum() - counts
+    pool = rng.integers(0, 12, counts.sum())
+    priority = rng.integers(0, 5, counts.sum())
+    z = rng.integers(-20, 0, counts.sum()).astype(float)
+    expected, front = [], []
+    for a, n in zip(start, counts):
+        ids = [i for i in range(a, a + n) if pool[i] == min(pool[a:a + n])]
+        front.append(max(z[ids]))
+        expected.append(min((i for i in ids if z[i] >= front[-1] - 2), key=priority.__getitem__))
+    picked, depth = hl_.source_winners(start, pool, priority, z, 2)
+    ok(picked.tolist() == expected and depth.tolist() == front,
+       'hidden-lines: source pools keep the first level owner in tree order and the front depth, including dense ties')
+source_winner_tests()
+
 
 # snap rounding run by run (snap_round): lone lines, some under a grid step, crossing and touching clusters, closed
 # rings, lines ending short of others, and a line's copies in a run, scattered and reversed, in one shuffled order,
@@ -1506,7 +1691,7 @@ def hl_req_ground_(td):
     r_ = json.loads((td / 'request.json').read_text())
     r_['groups'] = [dict(g, ground=True) if g['id'] == 'earth' else g for g in r_['groups']]
     (td / 'request.json').write_text(json.dumps(r_))
-td_mg_ = Path(tempfile.mkdtemp(prefix='hl-massing-'))
+td_mg_ = suite_folder('hl-massing-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'hidden' / f_, td_mg_ / f_)
 hl_req_ground_(td_mg_)
@@ -1524,7 +1709,7 @@ ok(rep_mg_['cuts']['merged'] == [dict(body='earth', into='house')] and ('CUT', '
 def hl_post_(sc):
     rk_ = {r['o']: r for r in sc['rings']}
     sc['objects'][max(rk_, key=lambda o: min(p[0] for p in rk_[o]['pts']) if sc['objects'][o]['group'] == 'walls' else -1e9)]['group'] = 'posts'
-td_po_ = Path(tempfile.mkdtemp(prefix='hl-posts-'))
+td_po_ = suite_folder('hl-posts-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-lwall' / f_, td_po_ / f_)
 r_po_ = json.loads((td_po_ / 'request.json').read_text())
@@ -1555,7 +1740,7 @@ ok(any(e['closed'] and len(e['pts']) == 4 for e in pl_lp_),
    + str([(len(e['pts']), e['closed']) for e in pl_lp_]))
 
 # --check's gap and regions: a heavy line with a 2 pt break in it, and two cut regions, one with a hole
-td_cg_ = Path(tempfile.mkdtemp(prefix='hl-check2-'))
+td_cg_ = suite_folder('hl-check2-')
 (td_cg_ / 'page.svg').write_text(
     '<svg xmlns="http://www.w3.org/2000/svg" width="100pt" height="100pt" viewBox="0 0 100 100">'
     '<g id="OUTLINE"><path d="M10 10 L40 10 M42 10 L90 10" stroke="#000" stroke-width="0.9" fill="none"/></g>'
@@ -1591,7 +1776,7 @@ ok(db_sp_.get('from_span') and len(db_sp_.get('bands_m', [])) == 2 and 0 < db_sp
 # --rhino: the drawing as rhino/hidden_lines.py adds it to the model, a sublayer a class at its print width, in model units
 rh_ = {}
 for sc_r_ in ('cut-rooms', 'coplanar'):
-    td_r_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_r_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / sc_r_ / f_, td_r_ / f_)
     with contextlib.redirect_stdout(io.StringIO()):
@@ -1641,7 +1826,7 @@ ic_.line('BEYOND', (0.5, 6), (2, 6))                          # ending on the ou
 ic_.line('BEYOND', (3, 2 + ic_.pt(0.005)), (9, 2 + ic_.pt(0.005)))
 ic_.line('GROUND', (2.5, 9), (9.5, 9), stroke='K100', weight='fine')
 ic_.polygon('BEYOND', [[(3, 3.5), (9, 3.5), (9, 3.8), (3, 3.8)]], fill='K6', stroke='none')
-icd_ = Path(tempfile.mkdtemp(prefix='hl-'))
+icd_ = suite_folder('hl-')
 ic_.to_svg(icd_ / 'inside.svg', canvas=(20 * ic_.k, 14 * ic_.k), origin=(0.0, 14 * ic_.k))
 ic_len_, ic_pcs_ = fz_.inside_cut(icd_ / 'inside.svg')
 ic_want_ = (7 + 2 * math.sqrt(2)) * ic_.k
@@ -1680,7 +1865,7 @@ def hl_ic_plant_(d, skip=(), inset=0.01):
     a_, b_ = (hl_page_(FX / 'hidden-lines' / 'cut-rooms', p) for p in ((2, 8, 2.5), (5, 8, 2.5)))
     d.line('OUTLINE', (a_[0] / d.k, (400 - a_[1]) / d.k), (b_[0] / d.k, (400 - b_[1]) / d.k), sub='annex profiles')
     return hl_ic_real_(d, skip, inset)
-td_ic_ = Path(tempfile.mkdtemp(prefix='hl-'))
+td_ic_ = suite_folder('hl-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'cut-rooms' / f_, td_ic_ / f_)
 hl_.inside_cut = hl_ic_plant_
@@ -1703,7 +1888,7 @@ from hiddenlines import idbuf as ib_
 def hl_faces_(scene, edit=None, vis='faces', req=None):
     """a scene drawn with visibility vis, edit(scene_json) changing its export first, req added to its request:
     (report, svg, folder)"""
-    td_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / scene / f_, td_ / f_)
     if edit:
@@ -1784,6 +1969,35 @@ sg_got_ = [hl_segs_(sg_mix_, 0.05, 1), hl_segs_(sg_mix_, 3.0, 2), hl_segs_(sg_di
 ok(all(s_ for s_, _ in sg_got_) and {p_ for _, p_ in sg_got_} == {True, False},
    f'hidden-lines: the proximity queries give what an STRtree\'s dwithin gives, pair for pair and in its order, for '
    f'points on the distance and a hair either side of it, through the pieces and the whole segments: {sg_got_}')
+
+def own_box_tests():
+    import shapely
+    for line, q, radius in (([(0.559, 0.559), (100.559, 100.559)], (0.059, 0.559), 0.5),
+                            ([(-200.1, -200.1), (-0.1, -0.1)], (0.5, -0.1), 0.6)):
+        tree = hl_.Segs([line], 1.)
+        pts = np.array([q])
+        qi, pi = tree.candidates(pts, radius, order=False)
+        expected = tree.tree.query(shapely.points(pts), predicate='dwithin', distance=radius)
+        if not len(qi) or tree.within_box(pts, qi, pi, radius).any() != bool(len(expected[0])):
+            return False
+    return True
+
+
+ok(own_box_tests(), 'hidden-lines: a padded piece query still respects the original envelope on both sides')
+
+
+def hl_sample_order_():
+    pc = np.array([0, 0, 0, 2, 2, 5])
+    t = np.array([0., 0.5, 1., 0., 0.5, 0.])
+    new = np.array([0, 0, 0, 1, 2, 6])
+    at = np.array([0.25, 0.5, 0.5, 0.1, 0., 0.])
+    for k in (0, 3, len(new)):
+        order = ib_._sample_order(pc, t, new[:k], at[:k])
+        if not np.array_equal(order, np.lexsort((np.r_[t, at[:k]], np.r_[pc, new[:k]]))):
+            return False
+    return True
+ok(hl_sample_order_(), 'hidden-lines: samples between crossings keep piece and parameter order, including ties')
+
 
 # the ID buffer a tile at a time: in tiles of 64 pixels (16 pt), none kept between queries, scenes of 560 x 400 pt draw
 # the same drawing and report, depth bands by share and all, as in one tile over the frame, the default for them
@@ -2105,6 +2319,10 @@ t_wd_ = np.arange(40)[:, None] * np.array([1, 2, 2]) / 3 * r_wd_
 C_wd_ = np.concatenate([C_wd_, [0.2, 0, -1000] + t_wd_ * (1 - 1e-6), [0.2, 0.1, -1000] + t_wd_ * (1 + 1e-6),
                         [0.3, 0.2, -1000] + rng_wd_.uniform(0, 8 * r_wd_, (400, 3))])
 C_wd_ = C_wd_[rng_wd_.permutation(len(C_wd_))]
+copies_wd_ = np.array([[1., 2., 0.], [0., 3., 1.], [1., 2., -0.], [1., 1., 5.], [1., 2., -1.],
+                       [0., 3., 1.], [1., 2., -1. + r_wd_ / 2]])
+ok(ib_.weld(copies_wd_, r_wd_).tolist() == [3, 0, 3, 1, 2, 0, 2],
+   'hidden-lines: a weld numbers repeated vertices, signed zeros and near copies by the first xyz in each group')
 got_wd_, ref_wd_ = ib_.weld(C_wd_, r_wd_), ib_pairs_weld_(C_wd_, r_wd_)
 big_wd_ = ib_.weld(ib_stack_(100_000), r_wd_)
 ok(np.array_equal(got_wd_, ref_wd_) and len(np.unique(ref_wd_)) > 44
@@ -2119,7 +2337,7 @@ ok(np.array_equal(got_wd_, ref_wd_) and len(np.unique(ref_wd_)) > 44
 s_or_ = json.loads((FX / 'hidden-lines' / 'tjunction' / 'scene.json').read_text())
 _, V_or_, _, _ = hl_.read_scene(FX / 'hidden-lines' / 'tjunction')
 org_ = [0.0, 0.0, float(np.round(V_or_[:, 2].mean()))]
-td_or_ = Path(tempfile.mkdtemp(prefix='hl-'))
+td_or_ = suite_folder('hl-')
 for f_ in ('request.json', 'scene.json', 'meshes.bin'):
     shutil.copy(FX / 'hidden-lines' / 'tjunction' / f_, td_or_ / f_)
 raw_or_ = (td_or_ / 'meshes.bin').read_bytes()
@@ -2130,7 +2348,7 @@ s_or_['meshes']['origin'], s_or_['version'] = org_, 4
 _, V_or2_, _, _ = hl_.read_scene(td_or_)
 svg_or_ = {}
 for name_, folder_ in (('v3', FX / 'hidden-lines' / 'tjunction'), ('v4', td_or_)):
-    td_x_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_x_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(folder_ / f_, td_x_ / f_)
     rq_x_ = json.loads((td_x_ / 'request.json').read_text())
@@ -2173,7 +2391,7 @@ spec_sy_.loader.exec_module(sy_)
 
 def hl_synth_(name, parts, view, groups, **kw):
     """a synthetic scene written and drawn in a temporary folder: (report, svg, folder)"""
-    td_ = Path(tempfile.mkdtemp(prefix='hl-')) / name
+    td_ = suite_folder('hl-') / name
     sy_.write(td_, parts, view, groups, **kw)
     d_, rep_ = hl_.build(td_ / 'request.json')
     rq_ = json.loads((td_ / 'request.json').read_text())
@@ -2197,7 +2415,7 @@ hl_empty_msg_ = ("Rhino's hidden-line engine returned no visible line in the fra
 hl_empty_g_ = [dict(id='box', layers=['hl::empty::*'], layer='DETAIL', profile_layer='OUTLINE')]
 hl_empty_v_ = dict(direction=(0, 1, 0), target=(0.5, 0.5, 0.5))
 for mode_ in ('hidden', 'off-frame', 'absent'):
-    td_ = Path(tempfile.mkdtemp(prefix='hl-')) / 'engine-empty'
+    td_ = suite_folder('hl-') / 'engine-empty'
     sy_.write(td_, [dict(layer='hl::empty::box', group='box', tris=sy_.box(0, 0, 0, 1, 1, 1))],
               hl_empty_v_, hl_empty_g_, request=dict(visibility='engine'))
     sc_ = json.loads((td_ / 'scene.json').read_text())
@@ -2226,7 +2444,7 @@ for mode_ in ('hidden', 'off-frame', 'absent'):
     shutil.rmtree(td_.parent)
 
 for mode_ in ('no-meshes', 'faces-empty', 'explicit-faces-empty'):
-    td_ = Path(tempfile.mkdtemp(prefix='hl-')) / 'empty-frame'
+    td_ = suite_folder('hl-') / 'empty-frame'
     part_ = dict(layer='hl::empty::box', group='box', curve=[(100, 0, 0), (101, 0, 1)]) if mode_ == 'no-meshes' else \
         dict(layer='hl::empty::box', group='box', tris=sy_.box(100, 0, 0, 101, 1, 1))
     sy_.write(td_, [part_], hl_empty_v_, hl_empty_g_,
@@ -2423,7 +2641,7 @@ def hl_sus_(fault, on=None):
                     o_ = seg['o'] if on is None else next(i for i, o in enumerate(s['objects']) if o['group'] == on)
                     s['objects'][o_]['issues'].append(fault if isinstance(fault, str) else 'open polysurface: 1 naked edges')
                 return
-    td_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / 'tjunction' / f_, td_ / f_)
     s_ = json.loads((td_ / 'scene.json').read_text())
@@ -2436,7 +2654,7 @@ row_su_ = [r_ for r_ in rep_su_['suspects'] if fx_su_ and r_['at_pt'] == fx_su_[
 iss_su_ = [i_ for i_ in rep_su_['issues'] if i_['issue'].startswith('open polysurface')]
 lint_su_ = None
 if row_su_:
-    td_su_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_su_ = suite_folder('hl-')
     (td_su_ / 'd.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
     (td_su_ / 'd-report.json').write_text(json.dumps(rep_su_ | {'_fates': None}, default=str))
     lint_su_ = lint.cause_of((fx_su_[0]['at_pt'][0] + 0.2, fx_su_[0]['at_pt'][1]), td_su_ / 'd.svg', load(td_su_ / 'd.svg'))
@@ -2458,7 +2676,7 @@ ok(fx_gr_ and not [r_ for r_ in rep_gr_['suspects'] if r_['at_pt'] == fx_gr_[0][
 # each object's points are grouped by a stable sort for its box and centre: two curve objects whose segments
 # interleave in the scene get the centres they get when each object's segments run together, and different ones
 def hl_centres_(order):
-    td_ = Path(tempfile.mkdtemp(prefix='hl-'))
+    td_ = suite_folder('hl-')
     for f_ in ('request.json', 'scene.json', 'meshes.bin'):
         shutil.copy(FX / 'hidden-lines' / 'tjunction' / f_, td_ / f_)
     s_ = json.loads((td_ / 'scene.json').read_text())
@@ -2479,7 +2697,7 @@ ok(len(ctr_run_) == 2 and ctr_run_ == ctr_mix_ and len({tuple(v_) for v_ in ctr_
 # the notch signature : a line 0.5 pt beside a heavier one whose end turns 0.5 pt
 # onto it is a notch; one whose end turns 2 pt onto a line, a line meeting one square on and a line ending free beside
 # one are not
-nt_ = Path(tempfile.mkdtemp(prefix='hl-')) / 'notch.svg'
+nt_ = suite_folder('hl-') / 'notch.svg'
 nt_.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><g id="CUT" fill="none" stroke="#000000" '
                'stroke-width="0.5"><path d="M10 10 L110 10"/><path d="M10 50 L110 50"/><path d="M10 80 L110 80"/></g>'
                '<g id="BEYOND" fill="none" stroke="#000000" stroke-width="0.12"><path d="M20 10.5 L60 10.5 L60 10"/>'
@@ -2851,7 +3069,7 @@ def h6_edge_on():
 def h6_bad_input():
     out = []
     for what in ('frame', 'scale', 'bin'):
-        td = Path(tempfile.mkdtemp(prefix='hl-')) / f'bad6-{what}'
+        td = suite_folder('hl-') / f'bad6-{what}'
         sy_.write(td, [dict(layer='hl::bd::a', group='a', tris=sy_.quad((-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1)))],
                   dict(direction=(0, 1, 0), target=(0, 0, 0)), [dict(id='a', layers=['hl::bd::a*'], layer='BEYOND')])
         rq = json.loads((td / 'request.json').read_text())
@@ -2890,7 +3108,7 @@ def h6_chords():
 # a box whose ring is narrower than its clipped mesh (half as wide): the cut follows the mesh, its base drawn whole,
 # and the disagreement is reported as the model's
 def h6_ring():
-    td = Path(tempfile.mkdtemp(prefix='hl-')) / 'ring6'
+    td = suite_folder('hl-') / 'ring6'
     sy_.write(td, [dict(layer='hl::rg::a box', group='a', solid=True, tris=sy_.box(-1, -1, -1, 1, 1, 1))],
               dict(direction=(0, 1, 0), target=(0, 0, 0)), [dict(id='a', layers=['hl::rg::a*'], layer='CUT')],
               clip=dict(origin=(0, 0, 0), normal=(0, 1, 0)), scale=100, frame=(120, 100))
@@ -2924,7 +3142,7 @@ def h6_glance():
         return t
     out = {}
     for g_ in (0.02, 0.08):
-        td = Path(tempfile.mkdtemp(prefix='hl-')) / f'glance6-{g_}'
+        td = suite_folder('hl-') / f'glance6-{g_}'
         sy_.write(td, [dict(layer='hl::gl::a slab', group='a', solid=True, tris=zprism(P_, 0.0, 1.0))],
                   dict(direction=(0, 1, 0), target=(0, 0, 0.5)), [dict(id='a', layers=['hl::gl::a*'], layer='CUT')],
                   clip=dict(origin=(0, 0, 0), normal=(0, 1, 0)), scale=100, frame=(160, 80))
@@ -3149,7 +3367,7 @@ ok(th7_['A'][0][1] and th7_['A'][2][1] and not th7_['B'][0][1] and th7_['B'][1][
 # its long folds left out of the export as Rhino leaves a smooth surface's out. The mesh's own folds are no edge of the
 # model and are not drawn; its rims and its mesh's silhouettes are, one closed outline
 def h7_folds():
-    td = Path(tempfile.mkdtemp(prefix='hl-')) / 'folds7'
+    td = suite_folder('hl-') / 'folds7'
     ring = [(0.3 * math.cos(a), 0.3 * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 13)[:-1]]
     sy_.write(td, [dict(layer='hl::fd::b col', group='b', solid=True, tris=sy_.prism(ring, 0, 1.0)), back7_('fd')],
               dict(direction=(1, 0, 0), target=(0, 0.5, 0)), ab7_('fd'), scale=100, frame=(60, 40), request=dict(visibility='faces'))
@@ -3172,7 +3390,7 @@ ok(fd7_[0][0][1] and fd7_[1] == [True], f'hidden-lines: a smooth cylinder\'s mes
 # ones, for the faces to judge. The gap is drawn from the engine's line; the edge moved whole stays the faces' to judge,
 # behind a face, and the mesh's own edge is drawn there
 def h7_own(whole):
-    td = Path(tempfile.mkdtemp(prefix='hl-')) / 'own7'
+    td = suite_folder('hl-') / 'own7'
     sy_.write(td, [dict(layer='hl::ow::b box', group='b', solid=True, tris=sy_.box(0, 0, 0, 1, 0.5, 0.5)), back7_('ow')],
               dict(direction=(0, 1, -0.4), target=(0.5, 0.25, 0.25)), ab7_('ow'), scale=100, frame=(60, 40), request=dict(visibility='faces'))
     sc = json.loads((td / 'scene.json').read_text())
@@ -3208,7 +3426,7 @@ def h8_gap():
              dict(layer='hl::gp::b two', group='b', curve=[xz7_(2 + g_, 0), xz7_(3, 0)]),
              dict(layer='hl::gp::b three', group='b', curve=[xz7_(0, 1), xz7_(1, 1)]), dict(layer='hl::gp::b three', group='b', curve=[xz7_(1 + 0.3 * pt7_, 1), xz7_(2, 1)]),
              back7_('gp')]
-    td = Path(tempfile.mkdtemp(prefix='hl-')) / 'gap8'
+    td = suite_folder('hl-') / 'gap8'
     sy_.write(td, parts, dict(direction=(0, 1, 0), target=(1.5, 0, 0.5)), ab7_('gp'), scale=100, frame=(120, 60))
     sc = json.loads((td / 'scene.json').read_text())
     for s_ in sc['segments']:                          # each line's second piece, one object with its first
@@ -4095,7 +4313,7 @@ def rename_scene_(units, bands, own=False):
     return dr
 
 
-rename_dir_ = Path(tempfile.mkdtemp(prefix='hl-names-'))
+rename_dir_ = suite_folder('hl-names-')
 rename_ns_ = '{http://www.inkscape.org/namespaces/inkscape}'
 for rename_units_, rename_bands_, rename_own_ in [('m', [2.05, 4.92], False), ('ft', [2.05, 4.92], False),
                                                 ('m', [], False), ('m', [1, 2, 3], False), ('m', [1, 2], True)]:
@@ -4180,7 +4398,7 @@ for rename_i_, (rename_sub_, rename_w_) in enumerate([('building profiles past 2
                                                      ('building profiles under 1 m', 'heavy')]):
     rename_inter_.sublayer('OUTLINE', rename_sub_, rename_w_)
     rename_inter_.line('OUTLINE', (0, rename_i_ * 10), (10, rename_i_ * 10), sub=rename_sub_, dash='hidden')
-rename_inter_dir_ = Path(tempfile.mkdtemp(prefix='hl-order-'))
+rename_inter_dir_ = suite_folder('hl-order-')
 rename_inter_.to_svg(rename_inter_dir_ / 'before.svg')
 rename_inter_.to_ai(rename_inter_dir_ / 'before.ai')
 hl_.name_sublayers(rename_inter_, [1, 2], 1000)
@@ -4214,7 +4432,7 @@ ok(rename_dxf_styles_[0] == rename_dxf_styles_[1],
 shutil.rmtree(rename_inter_dir_)
 
 # source ownership changes only the Rhino payload
-src_td_ = Path(tempfile.mkdtemp(prefix='hl-source-'))
+src_td_ = suite_folder('hl-source-')
 sy_.write(src_td_, [dict(layer='Model::Windows', group='a', curve=[(-1, 0, 0), (0, 0, 0)]),
                    dict(layer='Model::Furniture::Chairs', group='a', curve=[(0, 0, 0), (1, 0, 0)])],
           dict(direction=(0, 1, 0), target=(0, 0, 0)), [dict(id='a', layer='DETAIL')], scale=100, frame=(120, 100))
@@ -4453,6 +4671,8 @@ def bring_in_colour_tests():
 
 bring_in_colour_tests()
 shutil.rmtree(src_td_)
+scratch.cleanup()
+ok(not Path(scratch.name).exists(), 'hl: the suite removes its temporary folders')
 
 
 if __name__ == '__main__':

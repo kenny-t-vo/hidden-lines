@@ -537,6 +537,38 @@ def _halve(c, q0, q1, r0, r1, tri, ox, oy, start, items, cx0, cy0, cbw, P, tri_o
                     out[e] = a
 
 
+@njit(cache=True)
+def _any_segment(points, order, boxes, segments, ab, length2, radius, eps):
+    """per point: 1 on the inner disk, 2 for an unresolved boundary, 0 outside all disks"""
+    leaves = len(boxes) // 2
+    hit = np.zeros(len(points), np.uint8)
+    inner, outer = (radius - eps) ** 2, (radius + eps) ** 2
+    for j, (x, y) in enumerate(points):
+        node = 1
+        while True:
+            x0, y0, x1, y1 = boxes[node]
+            if x0 <= x + radius and x1 >= x - radius and y0 <= y + radius and y1 >= y - radius:
+                if node < leaves:
+                    node *= 2
+                    continue
+                k = order[node - leaves]
+                u, v = x - segments[k, 0, 0], y - segments[k, 0, 1]
+                a, b = ab[k]
+                t = min(1., max(0., (u * a + v * b) / length2[k]))
+                d2 = (a * t - u) ** 2 + (b * t - v) ** 2
+                if d2 <= inner:
+                    hit[j] = 1
+                    break
+                if d2 <= outer:
+                    hit[j] = 2
+            while node & 1:
+                node //= 2
+            if node == 0:
+                break
+            node += 1
+    return hit
+
+
 def _f64(a):
     return np.ascontiguousarray(a, dtype=np.float64)
 
@@ -787,6 +819,21 @@ def samples(lines, k, W, H):
     return dict(A=A, B=B, pc0=pc0, line=li[pc], pc=pc, t=i / parts[pc])
 
 
+@njit(cache=True)
+def _sample_order(pc, t, pc_n, t_n):
+    """both runs sorted by piece, then parameter; the original sample first on a tie"""
+    order = np.empty(len(pc) + len(pc_n), dtype=np.int64)
+    i, j = 0, 0
+    for q in range(len(order)):
+        if i == len(pc) or (j < len(pc_n) and (pc_n[j] < pc[i] or (pc_n[j] == pc[i] and t_n[j] < t[i]))):
+            order[q] = len(pc) + j
+            j += 1
+        else:
+            order[q] = i
+            i += 1
+    return order
+
+
 def between(S, OA, OB, k):
     """S (samples) with a sample added between two crossings of a piece with the outline segments OA OB (n x 2, frame
     units: the meshes' boundaries, creases and silhouettes, where what is behind can turn seen or hidden) that lie
@@ -827,7 +874,7 @@ def between(S, OA, OB, k):
     pc = np.r_[S['pc'], pc_n]
     t = np.r_[S['t'], t_n]
     extra = np.r_[np.zeros(len(S['t']), dtype=bool), np.ones(len(t_n), dtype=bool)]
-    o_ = np.lexsort((t, pc))
+    o_ = _sample_order(S['pc'], S['t'], pc_n, t_n)
     return dict(S, pc=pc[o_], t=t[o_], line=line_of[pc[o_]], extra=extra[o_])
 
 
@@ -956,16 +1003,61 @@ def _weld(X, K, o, r2):
     return ids
 
 
+@njit(cache=True)
+def _vertex_order(bits, floats):
+    """stable xyz ranks for finite float64 or signed int64 rows, including equal signed zeros"""
+    sign = np.uint64(1) << np.uint64(63)
+    n = len(bits)
+    order = np.arange(n)
+    tmp = np.empty(n, np.int64)
+    keys = np.empty(n, np.uint64)
+    counts = np.empty(256, np.int64)
+    for dim in (2, 1, 0):
+        changed = np.uint64(0)
+        for i in range(n):
+            u = bits[i, dim]
+            if floats and u == sign:
+                u = np.uint64(0)
+            keys[i] = ~u if floats and u & sign else u ^ sign
+            changed |= keys[i] ^ keys[0]
+        for shift in range(0, 64, 8):
+            if not ((changed >> shift) & 255):
+                continue
+            counts.fill(0)
+            for key in keys:
+                counts[(key >> shift) & 255] += 1
+            at = 0
+            for j in range(256):
+                m = counts[j]
+                counts[j] = at
+                at += m
+            for i in order:
+                j = (keys[i] >> shift) & 255
+                tmp[counts[j]] = i
+                counts[j] += 1
+            order, tmp = tmp, order
+    return order
+
+
 def weld(C, r):
     """an id for each point of C (n x 3), equal for points within r of each other, through chains of them, numbered
     from 0 in order of each group's first point as np.unique orders them. The points are welded through cells 0.55 r a
     side, so n points stacked within r cost n, not n^2: a cell's points lie under 0.96 r apart, so all weld, and points
     in cells three apart in an axis 1.1 r or more, so a cell is measured only against the cells within two of it, while
     r is over 2^-46 of the coordinates (2^-22 in mesh_edges)"""
-    U, inv = np.unique(C, axis=0, return_inverse=True)
+    C = np.asarray(C)
+    order = (_vertex_order(C.view(np.uint64), True) if len(C) >= 4096 and C.dtype == np.float64
+             else np.lexsort(C.T[::-1]))
+    sorted_c = C[order]
+    first = np.ones(len(C), dtype=bool)
+    first[1:] = (sorted_c[1:] != sorted_c[:-1]).any(1)
+    U = sorted_c[first]
+    inv = np.empty(len(C), dtype=np.int64)
+    inv[order] = first.cumsum() - 1
+    del order, sorted_c, first
     G = np.floor(U / (0.55 * r)).astype(np.int64)
-    o = np.lexsort((G[:, 2], G[:, 1], G[:, 0]))
-    return _weld(U[o], G[o], o, r * r)[inv.ravel()]
+    o = _vertex_order(G.view(np.uint64), False) if len(G) >= 4096 else np.lexsort(G.T[::-1])
+    return _weld(U[o], G[o], o, r * r)[inv]
 
 
 def openings(Vp, C, Fw, Fl, T, nrm, tt, wa, wb, la, lb, start, cnt):
@@ -1107,6 +1199,29 @@ def openings(Vp, C, Fw, Fl, T, nrm, tt, wa, wb, la, lb, start, cnt):
     return flag
 
 
+@njit(cache=True)
+def _edge_order(lo, hi, vertices):
+    """stable endpoint order on local vertex numbers in [0, vertices)"""
+    order = np.arange(len(hi))
+    tmp = np.empty_like(order)
+    counts = np.empty(vertices, np.int64)
+    for key in (hi, lo):
+        counts.fill(0)
+        for j in key:
+            counts[j] += 1
+        at = 0
+        for i in range(vertices):
+            n = counts[i]
+            counts[i] = at
+            at += n
+        for i in order:
+            j = key[i]
+            tmp[counts[j]] = i
+            counts[j] += 1
+        order, tmp = tmp, order
+    return order
+
+
 def mesh_edges(V, F, items, objects, cam, persp, near=None, on_clip=None):
     """the edges of the meshes of objects (a set). Each object's vertices are welded within 1e-6 of its size or two
     float32 steps of its largest coordinate, whichever is more (the export writes a clipped triangle's vertices apart);
@@ -1147,7 +1262,7 @@ def mesh_edges(V, F, items, objects, cam, persp, near=None, on_clip=None):
         tt = np.repeat(T, 3)
         lo, hi = np.minimum(a, b), np.maximum(a, b)
         fwd = a < b
-        order = np.lexsort((hi, lo))
+        order = _edge_order(lo, hi, len(C))
         lo, hi, fwd, tt, la, lb, a, b = lo[order], hi[order], fwd[order], tt[order], la[order], lb[order], a[order], b[order]
         start = np.nonzero(np.concatenate([[True], (lo[1:] != lo[:-1]) | (hi[1:] != hi[:-1])]))[0]
         cnt = np.diff(np.concatenate([start, [len(lo)]]))

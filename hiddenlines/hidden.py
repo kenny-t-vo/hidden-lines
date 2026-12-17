@@ -426,17 +426,21 @@ def held_to_model(report, drawn, src, scene, draw_g, o_group, hidden, taken, str
     report['model'] = out
 
 
-def read_scene(folder):
+def read_scene(folder, data=None):
     """scene.json, and meshes.bin as (vertices n x 3, triangles m x 3 of global vertex indices, each triangle's object).
     From version 4 the export writes the vertices less meshes.origin, which float32 would round 0.2 pt off at the model's
     depth (78,740 in from the camera); it is added back here, and an older export has none"""
     import numpy as np
-    s = json.loads((folder / 'scene.json').read_text(encoding='utf-8'))
-    raw = (folder / 'meshes.bin').read_bytes()
+    text, raw = data if data is not None else ((folder / 'scene.json').read_bytes(), (folder / 'meshes.bin').read_bytes())
+    s = json.loads(text)
     nv, nt = s['meshes']['vertices'], s['meshes']['triangles']
     if len(raw) < 12 * (nv + nt):                      # float32 x 3 a vertex, int32 x 3 a triangle
         raise SystemExit(f'hidden-lines: {folder / "meshes.bin"} holds {len(raw)} bytes, short of the {12 * (nv + nt)} '
                          f'its scene.json says ({nv} vertices, {nt} triangles); export again')
+    if 'mesh_sha256' in s:
+        import hashlib
+        if hashlib.sha256(raw).hexdigest() != s['mesh_sha256']:
+            raise SystemExit('hidden-lines: meshes.bin belongs to another export; export again')
     V = np.frombuffer(raw, dtype='<f4', count=nv * 3).reshape(-1, 3).astype(float)
     if s['meshes'].get('origin'):
         V += np.array(s['meshes']['origin'], dtype=float)
@@ -446,6 +450,53 @@ def read_scene(folder):
         F[it['f0']:it['f0'] + it['nf']] += it['v0']
         tri_o[it['f0']:it['f0'] + it['nf']] = it['o']
     return s, V, F, tri_o
+
+
+def check_export(scene, req):
+    """fields recorded by the exporter; legacy scenes carry only the resulting direction and planes"""
+    def stale(field):
+        raise SystemExit(f'hidden-lines: {field} differs from the scene; export again')
+
+    if 'exported' in scene:
+        old = scene['exported']
+        for field in ('view', 'clip', 'frame', 'scale', 'tolerance_pt', 'objects'):
+            if old.get(field) != req.get(field):
+                stale(field)
+
+        def selection(groups):
+            fields = ('id', 'layers', 'not_layers', 'where', 'exclude', 'keep_user', 'draw', 'hides',
+                      'mesh', 'hidden', 'above', 'union', 'ground', 'cut')
+            return [{k: g.get(k) for k in fields} for g in groups]
+
+        if selection(old['groups']) != selection(req['groups']):
+            stale('groups')
+        return
+    if scene.get('version', 0) < 4 or 'view' not in req:
+        return
+
+    def agrees(a, b):
+        n = math.hypot(*a)
+        return n and math.dist([x / n for x in a], b) < 1e-9
+
+    view = req['view']
+    direction = view.get('direction')
+    if view.get('lens_mm') and view.get('camera'):
+        direction = [x - y for x, y in zip(view['target'], view['camera'])]
+    elif direction is None and 'bearing' in view:
+        b, e = math.radians(view['bearing']), math.radians(view['elevation'])
+        direction = [-math.sin(b) * math.cos(e), -math.cos(b) * math.cos(e), -math.sin(e)]
+    if direction and 'direction' in scene['view']:
+        if view.get('two_point'):
+            direction = [direction[0], direction[1], 0.]
+        if not agrees(direction, scene['view']['direction']):
+            stale('view')
+    planes = req.get('clip') or []
+    if isinstance(planes, dict):
+        planes = [planes]
+    cut = scene.get('clip', [])
+    if len(cut) != len(planes) or any(p['origin'] != q['origin'] or not agrees(p['normal'], q['normal'])
+                                       for p, q in zip(planes, cut)):
+        stale('clip')
 
 
 class Tris:
@@ -605,6 +656,16 @@ class Segs:
         qi, pi = ptree.query(shapely.box(P[:, 0] - r, P[:, 1] - r, P[:, 0] + r, P[:, 1] + r))
         return self.ranked(qi, of[pi]) if order else (qi, of[pi])
 
+    def within_box(self, pts, qi, pi, radius):
+        """the original segment envelope before the prepared point distance, as in tree.query"""
+        import shapely
+        hit = (self.lo[pi, 0] <= pts[qi, 0] + radius) & (self.hi[pi, 0] >= pts[qi, 0] - radius) & (
+            self.lo[pi, 1] <= pts[qi, 1] + radius) & (self.hi[pi, 1] >= pts[qi, 1] - radius)
+        points = shapely.points(pts[qi[hit]])
+        shapely.prepare(points)
+        hit[hit] = shapely.dwithin(points, self.lines[pi[hit]], radius)
+        return hit
+
     def judged(self, P, qi, si, distance):
         """which pairs (point of P, segment) lie within distance as tree's dwithin judges them: by their distance in
         numpy where it lies further than eps from distance either way (both are off the true distance by some 1e-15 of
@@ -617,7 +678,7 @@ class Segs:
         t = np.clip((wx * ax + wy * ay) / self.l2[si], 0.0, 1.0)
         d2 = (ax * t - wx) ** 2 + (ay * t - wy) ** 2
         eps = max(self.eps, 1e-9 * (1.0 + float(np.abs(P).max(initial=0.0))))
-        ok = d2 <= (distance - eps) ** 2
+        ok = (distance >= eps) & (d2 <= (distance - eps) ** 2)
         close = np.flatnonzero(~ok & (d2 <= (distance + eps) ** 2))
         if len(close):
             q_, s_ = qi[close], si[close]
@@ -637,6 +698,23 @@ class Segs:
         ok = self.judged(P, qi, si, distance)
         return qi[ok], si[ok]
 
+    @cached_property
+    def bounds(self):
+        """binary boxes in tree order, root at 1 and unused leaves empty"""
+        import numpy as np
+        ids = self.order[0]
+        size = 1 << (len(ids) - 1).bit_length()
+        boxes = np.empty((size * 2, 4))
+        boxes[size:size + len(ids), :2] = self.lo[ids]
+        boxes[size:size + len(ids), 2:] = self.hi[ids]
+        boxes[size + len(ids):] = (np.inf, np.inf, -np.inf, -np.inf)
+        while size > 1:
+            a, b = boxes[size:2 * size:2], boxes[size + 1:2 * size:2]
+            boxes[size // 2:size, :2] = np.minimum(a[:, :2], b[:, :2])
+            boxes[size // 2:size, 2:] = np.maximum(a[:, 2:], b[:, 2:])
+            size //= 2
+        return boxes
+
     def near(self, P, distance):
         """for points P (n x 2), whether a segment lies within distance of each, as tree's dwithin judges it, 4,096
         points at a time"""
@@ -645,7 +723,18 @@ class Segs:
         hit, n = np.zeros(len(P), dtype=bool), max(1, CHUNK >> 6)
         for c in range(0, len(P), n):
             Pc = P[c:c + n]
-            qi, si = self.candidates(Pc, distance, order=False)
+            eps = max(self.eps, 1e-9 * (1.0 + float(np.abs(Pc).max(initial=0.0))))
+            if len(Pc) >= 256 and len(self.S) and distance >= eps and not self.by_pieces(distance):
+                from .idbuf import _any_segment
+                state = _any_segment(Pc, self.order[0], self.bounds, self.S, self.ab, self.l2, distance, eps)
+                hit[c:c + len(Pc)] = state == 1
+                left = np.flatnonzero(state == 2)
+                if not len(left):
+                    continue
+                qi, si = self.candidates(Pc[left], distance, order=False)
+                qi = left[qi]
+            else:
+                qi, si = self.candidates(Pc, distance, order=False)
             hit[qi[self.judged(Pc, qi, si, distance)] + c] = True
         return hit
 
@@ -690,6 +779,19 @@ def free_ends(lines, others, grid):
     return out
 
 
+def source_winners(start, pool, priority, z, delta):
+    """sources grouped by edge, start the first index of each group. Within the lowest pool keep the earliest
+    group and object within delta of the front, breaking ties in source order. The edge depth stays at the front."""
+    import numpy as np
+    count = np.diff(np.r_[start, len(z)])
+    eligible = pool == np.repeat(np.minimum.reduceat(pool, start), count)
+    front = np.maximum.reduceat(np.where(eligible, z, -np.inf), start)
+    level = eligible & (z >= np.repeat(front - delta, count))
+    best = np.minimum.reduceat(np.where(level, priority, np.iinfo(np.int64).max), start)
+    win = level & (priority == np.repeat(best, count))
+    return np.minimum.reduceat(np.where(win, np.arange(len(z)), len(z)), start), front
+
+
 def snap_round(P, grid):
     """segments P (n x 4: x0, y0, x1, y1) noded by snap rounding on a grid this wide as shapely.union_all(their
     lines, grid_size=grid) nodes them: its parts' coordinates and the part of each (shapely.get_coordinates(parts,
@@ -709,6 +811,11 @@ def snap_round(P, grid):
     intersected pair by pair; noded a run at a time, small runs would cost a call each"""
     import numpy as np
     import shapely
+    if len(P) >= 256 and shapely.geos_version[:2] == (3, 14):
+        from .bundle import snap
+        xy = snap(P, grid)
+        if xy is not None:
+            return xy, np.arange(len(xy)) // 2
     n = len(P)
     flip = (P[:, 0] > P[:, 2]) | (P[:, 0] == P[:, 2]) & (P[:, 1] > P[:, 3])
     u = np.ascontiguousarray(np.where(flip[:, None], P[:, [2, 3, 0, 1]], P)).view(np.uint64)
@@ -1026,7 +1133,19 @@ def build(req_path, req=None, t=None):
     hidden_sources = []
     by_faces = req.get('visibility') == 'faces'
     folder = req_path.parent / req.get('out', 'hidden-lines')
-    scene, V, F, tri_o = read_scene(folder)
+    saved = data = None
+    if by_faces:
+        from . import keep, idbuf
+        data = (folder / 'scene.json').read_bytes(), (folder / 'meshes.bin').read_bytes()
+        stamp = keep.key(req, t, data)
+        saved = keep.load(stamp)
+    if saved is None:
+        scene, V, F, tri_o = read_scene(folder, data)
+    else:
+        meta, arrays = saved
+        scene = json.loads(data[0])
+        V, F, tri_o = (arrays.pop(key) for key in ('V', 'F', 'tri_o'))
+    del data
     hl = t['hidden_lines']
     lint_t = t['lint']
     objs = scene['objects']
@@ -1035,6 +1154,7 @@ def build(req_path, req=None, t=None):
     units = UNITS.get(round(float(scene['unit_mm']), 6))
     if units is None:
         raise SystemExit(f'hidden-lines: the model is in {scene["units"]}; draw from millimetres, centimetres, metres, inches or feet')
+    check_export(scene, req)
     f = float(scene['view']['true_factor'])
     persp = scene['view'].get('projection') == 'perspective'
     L_ = float(scene['view'].get('focal') or 0.0)      # a perspective's depth drawn at the request's scale
@@ -1084,8 +1204,13 @@ def build(req_path, req=None, t=None):
 
     meshed_o = set(int(x) for x in set(tri_o.tolist()))
     rank_o = np.array([prio[g] for g in o_group] + [len(prio)])
-    tris = Tris(V, F, tri_o, f, (hx, hy), rank_o, delta, persp)
-    del tri_o                                          # tris.o holds what is read of it
+    if saved is None:
+        tris = Tris(V, F, tri_o, f, (hx, hy), rank_o, delta, persp)
+    else:
+        tris = Tris.__new__(Tris)
+        tris.persp, tris.tie, tris.size = persp, delta, meta['size']
+        for field in ('P', 'area', 'lo', 'hi', 'o', 'rank'):
+            setattr(tris, field, arrays.pop(field))
     hide_kept = np.array([hides_g[o_group[o]] for o in tris.o.tolist()], dtype=bool)
 
     # ---- what the engine hid of a line lying on the surface in front of it: a curve drawn on a ruled roof seen at a
@@ -1194,8 +1319,18 @@ def build(req_path, req=None, t=None):
 
     def probed(s):
         return s.get('cut') is None and s.get('vis') in (None, 'under', 'dup') and hides_g[o_group[s['o']]]
-    if by_faces:
-        from . import idbuf
+    if saved is not None:
+        faced, faced_hid, slivers = meta['lines'], meta['hidden'], meta['slivers']
+        for item in faced_hid:
+            item['pts'] = np.asarray(item['pts'])
+        for group, points, obj in meta['sources']:
+            line = LineString(points)
+            hidden_sources.append((group, line, obj))
+            hidden_candidates.append((group, line, False))
+        report.update(meta['stats'])
+        tri_px, px_at, s_px = arrays.pop('pixels'), meta['offset'], meta['scale']
+        E = arrays
+    elif by_faces:
         T_f = time.time()
         tex_o = np.array([groups[g].get('layer') == 'TEXTURE' for g in o_group] + [False])   # tiles hide nothing
         mo = {o for o in range(len(objs)) if hides_g[o_group[o]] and draw_g[o_group[o]] and not tex_o[o]}
@@ -1253,9 +1388,9 @@ def build(req_path, req=None, t=None):
             t_f = buf.front(X_[hid_j], Y_[hid_j])
             front_o[hid_j] = np.where(t_f >= 0, tris.o[np.maximum(t_f, 0)], -1)
             judged = any(s_.get('vis') == 'under' for s_ in scene['segments'])   # an export the engine judged
-            own_l = np.array([judged and s_.get('vis') is None and s_['o'] for s_ in cand], dtype=object)
+            own_l = np.array([s_['o'] if judged and s_.get('vis') is None else -2 for s_ in cand])  # -1: no face
             mine_ = np.zeros(len(seen), dtype=bool)
-            mine_[hid_j] = [own_l[S['line'][j]] is not False and front_o[j] == own_l[S['line'][j]] for j in hid_j.tolist()]
+            mine_[hid_j] = front_o[hid_j] == own_l[S['line'][hid_j]]
             li_s, filled = S['line'], 0
             cut_ = np.nonzero((np.diff(hid_j) > 1) | (li_s[hid_j[1:]] != li_s[hid_j[:-1]]))[0]
             for a0, a1 in zip(np.r_[hid_j[0], hid_j[cut_ + 1]].tolist(), np.r_[hid_j[cut_], hid_j[-1]].tolist()):
@@ -1331,7 +1466,7 @@ def build(req_path, req=None, t=None):
         if eo:
             PO = np.concatenate([np.full(len(P_) - 1, o) for o, P_ in eo])
             PA_, PB_ = np.concatenate([P_[:-1] for _, P_ in eo]), np.concatenate([P_[1:] for _, P_ in eo])
-            own_t = shapely.STRtree(shapely.linestrings(np.stack([PA_[:, :2], PB_[:, :2]], 1)))
+            own_t = Segs(np.stack([PA_[:, :2], PB_[:, :2]], 1), PIECE_PT / k)
         ztol = 3 * MESH_PT / (k * f)                   # in camera units; at depth z in a perspective, times |z| / L
         sin20 = math.sin(math.radians(20))
 
@@ -1345,12 +1480,15 @@ def build(req_path, req=None, t=None):
             hit = np.zeros(len(Q), dtype=bool)
             if own_t is None or not len(Q):
                 return hit
-            for c in range(0, len(Q), CHUNK):
-                qi, pi = own_t.query(shapely.points(Q[c:c + CHUNK, :2]), predicate='dwithin',
-                                     distance=float(lint_t['near_pt']) / k)
-                qi = qi + c
-                mine = PO[pi] == o_q[qi]
+            radius = float(lint_t['near_pt']) / k
+            batch = max(1, CHUNK >> 6)
+            for c in range(0, len(Q), batch):
+                pts = Q[c:c + batch, :2]
+                qi, pi = own_t.candidates(pts, radius, order=False)
+                mine = PO[pi] == o_q[qi + c]
                 qi, pi = qi[mine], pi[mine]
+                near = own_t.within_box(pts, qi, pi, radius)
+                qi, pi = qi[near] + c, pi[near]
                 ab = PB_[pi, :2] - PA_[pi, :2]
                 along = np.abs(D[qi, 0] * ab[:, 1] - D[qi, 1] * ab[:, 0]) <= sin20 * np.hypot(ab[:, 0], ab[:, 1])
                 tq = np.clip(((Q[qi, :2] - PA_[pi, :2]) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-300), 0, 1)
@@ -1400,6 +1538,18 @@ def build(req_path, req=None, t=None):
         tri_px, px_at, s_px = buf.px, buf.px_at, buf.s     # what the depth bands read of the buffer
         del buf, cand, lines_, S, X_, Y_, Z_, seen, hid_j, front_o, ok_e, st_e, m_h, brk_h, st_h, en_h, eo, own_t, EA2, \
             EB2, me, EA3, EB3, D3, Q3, sil_, LM, S2, X2, Y2, Z2, seen2, ok2, j_, jm, DM, st_m
+
+        holes = E['hole'] != 0
+        stats = {k: v for k, v in report.items() if k.startswith('faces')}
+        meta = dict(lines=faced, hidden=faced_hid, slivers=slivers, offset=px_at, scale=s_px, size=tris.size,
+                    sources=[(g, list(line.coords), o) for g, line, o in hidden_sources], stats=stats)
+        arrays = {k: E[k][holes] for k in ('hole', 'a', 'b', 'obj')}
+        arrays.update({k: getattr(tris, k) for k in ('P', 'area', 'lo', 'hi', 'o', 'rank')})
+        keep.save(stamp, meta, dict(arrays, pixels=tri_px, V=V, F=F, tri_o=tri_o))
+    if by_faces:
+        report['faces']['seconds'] = round(time.time() - T0, 2) if saved is not None else report['faces']['seconds']
+        del meta, arrays, saved
+    del tri_o
 
     # ---- source pieces: every consecutive pair of a visible segment's points, clipped to the frame
     pieces = []                                        # (x0, y0, z0, x1, y1, z1, segment)
@@ -1624,15 +1774,54 @@ def build(req_path, req=None, t=None):
         L2 = (ab ** 2).sum(1)
         tt = np.clip(((p - a) * ab).sum(1) / np.where(L2 > 0, L2, 1), 0, 1)
         return np.hypot(*(a + ab * tt[:, None] - p).T), tt
-    srcs = defaultdict(list)                           # edge: [(piece, depth at its middle)]
+    n_e = len(edges)
+    srcs = [None] * n_e                                # slices of piece indices, in tree order
+    ring_of = [set() for _ in range(n_e)]
+    e_cut = np.zeros(n_e, dtype=bool)
+    e_piece = np.full(n_e, -1, dtype=np.int64)
+    e_z = np.empty(n_e)
+    piece_seg = PC[:, 6].astype(np.int64)
+    piece_o = np.array([s['o'] for s in segs], dtype=np.int64)[piece_seg]
+    piece_cut = np.array([s.get('cut') is not None for s in segs])[piece_seg]
+    piece_ring = np.asarray(seg_ring)[piece_seg]
+    # non-ring before ring; within each, solid before dashed before undrawn; texture last within each of those
+    dash = np.array([bool(x) for x in seg_dash])
+    texture = np.array([groups[g].get('layer') == 'TEXTURE' for g in o_group])
+    pool = 6 * piece_ring + np.where(seg_drawn, 2 * dash, 4)[piece_seg] + texture[piece_o]
+    priority = rank_o[piece_o] * len(objs) + piece_o
+
+    def sources(ee, pp, zz):
+        if not len(ee):
+            return
+        start = np.r_[0, np.flatnonzero(ee[1:] != ee[:-1]) + 1]
+        es = ee[start]
+        win, front = source_winners(start, pool[pp], priority[pp], zz, delta)
+        e_piece[es], e_z[es] = pp[win], front
+        e_cut[es] = np.logical_or.reduceat(piece_cut[pp], start)
+        rings = np.flatnonzero(piece_ring[pp])
+        for e, o in zip(ee[rings].tolist(), piece_o[pp[rings]].tolist()):
+            ring_of[e].add(o)
+        for e, lo, hi in zip(es.tolist(), start.tolist(), np.r_[start[1:], len(pp)].tolist()):
+            srcs[e] = pp[lo:hi]
     d12, n_ = 1.2 * g_, max(1, CHUNK >> 6)
-    for c in range(0, len(edges), n_):
+    packed = None
+    if (len(PC) >= 256 and not persp and not piece_cut.any() and not piece_ring.any()
+            and np.all(piece_o == piece_o[0]) and np.all(pool == pool[0])
+            and np.all(PC[:, 2] == PC[0, 2]) and np.all(PC[:, 5] == PC[0, 2])
+            and np.all(PC[:, 0] == PC[0, 0]) and np.all(PC[:, 3] == PC[0, 3])
+            and (len(nodes) + 4 * n_e) * len(PC) <= 1 << 30
+            and np.max(np.abs(src_segs.S)) < 1e5 * g_ and PC[0, 3] - PC[0, 0] > g_):
+        from .bundle import owners
+        packed = owners(PC[:, [0, 1, 3, 4]], nodes, edges, d12, src_segs.order[0])
+    if packed is not None:
+        e_piece[:], all_sources = packed
+        e_z.fill(PC[0, 2])
+    for c in range(0, len(edges) if packed is None else 0, n_):
         EA_, EB_ = EA[c:c + n_], EB[c:c + n_]
         qi, si_ = src_segs.query(EA_, d12 + src_segs.eps)
-        pa, pb = PC[si_][:, [0, 1]], PC[si_][:, [3, 4]]
+        pa, pb = PC[si_, :2], PC[si_, 3:5]
         da, _ = seg_dist(EA_[qi], pa, pb)
         db, _ = seg_dist(EB_[qi], pa, pb)
-        _, tm = seg_dist((EA_[qi] + EB_[qi]) / 2, pa, pb)
         e_lo, e_hi = np.minimum(EA_, EB_)[qi], np.maximum(EA_, EB_)[qi]
         along = (da <= d12) & (db <= d12) & \
             (src_segs.lo[si_, 0] <= e_hi[:, 0] + d12) & (src_segs.hi[si_, 0] >= e_lo[:, 0] - d12) & \
@@ -1642,51 +1831,26 @@ def build(req_path, req=None, t=None):
             G = shapely.linestrings(np.stack([EA_[qi[ask]], EB_[qi[ask]]], 1))
             shapely.prepare(G)
             along[ask] = shapely.dwithin(G, src_lines[si_[ask]], d12)
-        qi, si_, tm = qi[along] + c, si_[along], tm[along]
-        zmid = zl(PC[si_, 2], PC[si_, 5], tm)
-        for e, p, z in zip(qi.tolist(), si_.tolist(), zmid.tolist()):
-            srcs[e].append((p, z))
-    lost = [e for e in range(len(edges)) if e not in srcs]
-    if lost:                                           # snapping's own short links: the nearest piece
+        qi, si_ = qi[along], si_[along]
+        ab = src_segs.ab[si_]
+        L2 = (ab ** 2).sum(1)
+        offset = (EA_[qi] + EB_[qi]) / 2 - PC[si_, :2]
+        tm = np.clip((offset * ab).sum(1) / np.where(L2 > 0, L2, 1), 0, 1)
+        sources(qi + c, si_, zl(PC[si_, 2], PC[si_, 5], tm))
+    lost = np.flatnonzero(e_piece < 0)
+    if len(lost):                                      # snapping's own short links: the nearest piece
         nn = src_segs.tree.query_nearest(shapely.linestrings(np.stack([EA[lost], EB[lost]], 1)), all_matches=False)
-        for j, p in zip(nn[0].tolist(), nn[1].tolist()):
-            srcs[lost[j]].append((p, PC[p, 2]))
-    del src_segs
+        sources(lost[nn[0]], nn[1], PC[nn[1], 2])
+    del src_segs, pool, priority
     report['seconds']['graph'] = round(time.time() - T1, 2)
 
-    # ---- each edge's owner: the nearest of its sources, the earliest group among those level with it
     T2 = time.time()
-    n_e = len(edges)
-    owner = np.zeros(n_e, dtype=np.int64)
-    e_seg = np.zeros(n_e, dtype=np.int64)
-    e_piece = np.zeros(n_e, dtype=np.int64)            # the source piece it is owned by, for its true direction
-    e_z = np.zeros(n_e)
-    e_drawn = np.zeros(n_e, dtype=bool)
-    l_drawn = np.zeros(n_e, dtype=bool)                # drawn as a line, should it close no ring
-    e_dash = [None] * n_e                              # hidden or above, where only such lines lie along it
-    ring_of = [set(segs[int(PC[p, 6])]['o'] for p, _ in srcs[e] if seg_ring[int(PC[p, 6])]) for e in range(n_e)]
-    has_nr = [any(not seg_ring[int(PC[p, 6])] for p, _ in srcs[e]) for e in range(n_e)]
-    for e in range(n_e):
-        ss = srcs[e]
-        if ring_of[e] and has_nr[e]:
-            ss = [(p, z) for p, z in ss if not seg_ring[int(PC[p, 6])]]
-        drawn = [(p, z) for p, z in ss if seg_drawn[int(PC[p, 6])]]
-        solid_ = [(p, z) for p, z in drawn if not seg_dash[int(PC[p, 6])]]
-        pool = solid_ or drawn or ss
-        # a tile's line lying on another object's is that line: tiles hide nothing, and an outline the tiles owned took
-        # their weight and place stretch by stretch (the model's roof)
-        pool = [pz for pz in pool if groups[o_group[segs[int(PC[pz[0], 6])]['o']]].get('layer') != 'TEXTURE'] or pool
-        zt = max(z for _, z in pool)
-        level = [(p, z) for p, z in pool if z >= zt - delta]
-        p, z = min(level, key=lambda pz: (prio[o_group[segs[int(PC[pz[0], 6])]['o']]], segs[int(PC[pz[0], 6])]['o']))
-        e_seg[e] = int(PC[p, 6])
-        e_piece[e] = p
-        owner[e] = segs[e_seg[e]]['o']
-        e_z[e] = zt
-        e_dash[e] = None if solid_ else seg_dash[e_seg[e]]
-        l_drawn[e] = bool(drawn)
-        e_drawn[e] = bool(drawn) or bool(ring_of[e])
-    e_cut = [any(segs[int(PC[p, 6])].get('cut') is not None for p, _ in srcs[e]) for e in range(n_e)]   # a cut among its sources
+    owner = piece_o[e_piece]
+    e_seg = piece_seg[e_piece]
+    has_nr = ~piece_ring[e_piece]
+    l_drawn = seg_drawn[e_seg].astype(bool)
+    e_drawn = l_drawn | np.array([bool(r) for r in ring_of], dtype=bool)
+    e_dash = [seg_dash[j] for j in e_seg.tolist()]
 
     # ---- classes: the surfaces a hair either side of each edge's middle, and their depth at it
     mid = (EA + EB) / 2
@@ -2382,7 +2546,7 @@ def build(req_path, req=None, t=None):
         lines_k = defaultdict(list)                    # rkey: the live edges with a cut of its surfaces among their sources
         for e in range(len(edges)):
             if alive[e] and e_cut[first(e)] and not e_dash[first(e)]:
-                for b_ in {rkey[segs[int(PC[p_, 6])]['o']] for p_, _ in srcs[first(e)]
+                for b_ in {rkey[segs[int(PC[p_, 6])]['o']] for p_ in srcs[first(e)]
                            if segs[int(PC[p_, 6])].get('cut') is not None and segs[int(PC[p_, 6])]['o'] in open_o}:
                     lines_k[b_].append(e)
         for b_, es_b in sorted(lines_k.items()):
@@ -2836,12 +3000,11 @@ def build(req_path, req=None, t=None):
         # chords 0.61 pt apart read 0.56 pt apart once noded, the adversarial scenes' min-arc-1-chords); how a gap
         # closes along a line is read on the graph as before
         def src_of(e):
-            ss_ = srcs[first(e)]
-            o_ = int(owner[first(e)])
-            p_ = next((p_ for p_, _ in ss_ if segs[int(PC[p_, 6])]['o'] == o_), ss_[0][0] if ss_ else None)
-            return PC[p_, [0, 1, 3, 4]] if p_ is not None else None
-        SR = np.array([src_of(e) if src_of(e) is not None else np.r_[SA[j_], SB[j_]] for j_, e in enumerate(s_edge.tolist())],
-                      dtype=float).reshape(-1, 4)
+            x = first(e)
+            if packed is not None:
+                return e_piece[x]
+            return next(p for p in srcs[x] if piece_o[p] == owner[x])
+        SR = PC[[src_of(e) for e in s_edge.tolist()]][:, [0, 1, 3, 4]]
         AB = SB - SA                                   # each segment's run and length, and its source's, once
         LAB = np.maximum(np.hypot(AB[:, 0], AB[:, 1]), 1e-300)
         HD = SR[:, 2:] - SR[:, :2]
@@ -3367,13 +3530,14 @@ def build(req_path, req=None, t=None):
     def own_src(x):
         """the source pieces edge x is drawn from: a cut edge's section lines, any other its owner's; all of them where
         none is (a ring's edge merged with a stair's line 0.05 pt beside it, drawn halfway between, the model)"""
+        if packed is not None:
+            if x not in own_of:
+                own_of[x] = all_sources(first(x))
+            return own_of[x]
         if x not in own_of:
-            ss_ = [p_ for p_, _ in srcs[first(x)]]
-            if e_style[x] is RING:
-                own_ = [p_ for p_ in ss_ if segs[int(PC[p_, 6])].get('cut') is not None]
-            else:
-                own_ = [p_ for p_ in ss_ if segs[int(PC[p_, 6])]['o'] == int(owner[first(x)])]
-            own_of[x] = own_ or ss_
+            ss_ = srcs[first(x)]
+            mask = piece_cut[ss_] if e_style[x] is RING else piece_o[ss_] == owner[first(x)]
+            own_of[x] = ss_[mask].tolist() or ss_.tolist()
         return own_of[x]
 
     def true_pt(n):

@@ -48,6 +48,8 @@ def static_faces(td):
 def render(src, out=None, dpi=200, page=1):
     src = Path(src).absolute()
     out = Path(out).absolute() if out else src.with_suffix('.png')
+    if out.suffix != '.png':
+        raise SystemExit(f'render: expected a .png output, got {out}')
     if src.suffix.lower() == '.pdf':
         stem = str(out.with_suffix(''))
         subprocess.run(['pdftoppm', '-r', str(dpi), '-f', str(page), '-l', str(page), '-png', '-singlefile', str(src), stem], check=True)

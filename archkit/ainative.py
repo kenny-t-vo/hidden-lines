@@ -764,7 +764,7 @@ class Sheet:
     def __init__(self, w, name, visible, printing, locked, rgb):
         self.w, self.name = w, name
         self.flags = (visible, printing, locked, rgb)
-        self.out, self.kids = [], []
+        self.out, self.kids, self._groups = [], [], []
         self.swatch = None                              # the global colour its black strokes and fills take unless given one
 
     def _paint(self, fill, stroke, evenodd, dot=False):
@@ -873,7 +873,7 @@ class Sheet:
     def begin(self, name=None):
         """a group, closed by end()"""
         self.out += ['0 Ae', 'u']
-        self._groups = getattr(self, '_groups', []) + [name]
+        self._groups.append(name)
 
     def end(self):
         self.out += ['U'] + _named(self.w.name(self._groups.pop()))
@@ -883,12 +883,27 @@ class Sheet:
         30.6 writes them. On the Lb line a hidden layer has 0 in the first and seventh places, and the eighth is the
         colour's index, -1 for the rgb after it (a preset's index overrides the rgb); a hidden layer adds 1 Xw and a
         locked one 1 A, as it writes them"""
-        visible, printing, locked, rgb = self.flags
-        v = int(visible)
-        return (['%AI5_BeginLayer', f'{v} 1 {int(not locked)} {int(printing)} 0 0 {v} -1 {rgb[0]} {rgb[1]} {rgb[2]} 0 50 0 Lb',
-                 f'({ps_layer(self.name)}) Ln', '0 AE'] + _named(self.w.name(self.name)) + (['1 A'] if locked else ['0 A'])
-                + ([] if visible else ['1 Xw']) + ['0 Xw'] + (['0 A'] if locked else []) + self.out
-                + [l for k in self.kids for l in k.lines()] + ['LB', '%AI5_EndLayer--'])
+        out, stack = [], [self]
+        while stack:
+            layer = stack.pop()
+            if layer is None:
+                out.extend(['LB', '%AI5_EndLayer--'])
+                continue
+            visible, printing, locked, rgb = layer.flags
+            v = int(visible)
+            out.extend(['%AI5_BeginLayer', f'{v} 1 {int(not locked)} {int(printing)} 0 0 {v} -1 {rgb[0]} {rgb[1]} {rgb[2]} 0 50 0 Lb',
+                        f'({ps_layer(layer.name)}) Ln', '0 AE'])
+            out.extend(_named(self.w.name(layer.name)))
+            out.append('1 A' if locked else '0 A')
+            if not visible:
+                out.append('1 Xw')
+            out.append('0 Xw')
+            if locked:
+                out.append('0 A')
+            out.extend(layer.out)
+            stack.append(None)
+            stack.extend(reversed(layer.kids))
+        return out
 
 
 class Writer:
@@ -915,8 +930,12 @@ class Writer:
         """a name made unique in the document, as Illustrator would make it"""
         if not name:
             return None
-        self._names[name] += 1
-        return name if self._names[name] == 1 else f'{name}-{self._names[name]}'
+        base = candidate = uid(name)
+        while self._names[candidate]:
+            self._names[base] += 1
+            candidate = f'{base}-{self._names[base]}'
+        self._names[candidate] = 1
+        return candidate
 
     def define(self, name, cmyk):
         """a global process colour of its own CMYK (0 to 1), so a stroke or fill naming it as its swatch takes that
@@ -1007,7 +1026,12 @@ class Writer:
         # the art: every template layer out, ours in
         a = next(i for i, l in enumerate(t) if l.startswith('%AI5_BeginLayer'))
         b = max(i for i, l in enumerate(t) if l.startswith('%AI5_EndLayer'))
-        t[a:b + 1] = [l for L in self.layers for l in L.lines()]
+        # object ids are allocated while drawing, layer ids only while writing
+        names, self._names = self._names, self._names.copy()
+        try:
+            t[a:b + 1] = [l for L in self.layers for l in L.lines()]
+        finally:
+            self._names = names
         # artboards
         if self.boards:
             e = next(i for i, l in enumerate(t) if l.endswith('(ArtboardArray) ,'))

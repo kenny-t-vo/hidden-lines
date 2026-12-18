@@ -863,7 +863,8 @@ def check_open(st, i, j):
 def pair_list(req, st):
     hides = {g['id']: g.get('hides', True) for g in req['groups']}
     tol = st['tol'] * 2
-    items = [dict(n=n, bb=o['geom'].GetBoundingBox(True)) for n, o in enumerate(st['objs']) if o['kind'] == 'brep']
+    items = [dict(n=n, bb=o['geom'].GetBoundingBox(True), solid=o['geom'].IsSolid)
+             for n, o in enumerate(st['objs']) if o['kind'] == 'brep']
     order = sorted(items, key=lambda it: it['bb'].Min.X)
     pairs = []
     for a in range(len(order)):
@@ -878,7 +879,7 @@ def pair_list(req, st):
             ob = st['objs'][B['n']]
             if not (hides[oa['group']] or hides[ob['group']]):
                 continue                                  # see-through things hide nothing, so meet nothing
-            if not oa['geom'].IsSolid and not ob['geom'].IsSolid:
+            if not A['solid'] and not B['solid']:
                 continue                                  # two surfaces meet along their naked edges, drawn already
             pairs.append((A['n'], B['n']))
     st['pairs'], st['contacts'] = pairs, []

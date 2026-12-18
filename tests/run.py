@@ -226,6 +226,29 @@ def perspective_unit_tests():
 perspective_unit_tests()
 
 
+def solid_tests():
+    class Brep:
+        def __init__(self, solid):
+            self.solid, self.reads = solid, 0
+
+        def GetBoundingBox(self, accurate):
+            return types.SimpleNamespace(Min=types.SimpleNamespace(X=0, Y=0, Z=0),
+                                         Max=types.SimpleNamespace(X=1, Y=1, Z=1))
+
+        @property
+        def IsSolid(self):
+            self.reads += 1
+            return self.solid
+
+    objs = [dict(kind='brep', geom=Brep(i == 2), group='a') for i in range(4)]
+    state = dict(objs=objs, tol=0.01, log=[])
+    load_hidden_lines().pair_list(dict(groups=[dict(id='a')]), state)
+    return state['pairs'] == [(0, 2), (1, 2), (2, 3)] and all(o['geom'].reads == 1 for o in objs)
+
+
+ok(solid_tests(), 'hl: read solidity once per Brep and preserve the order of touching pairs')
+
+
 def mirrored_block_tests():
     """geoms() on nested blocks placed mirrored, with stand-ins that orient as RhinoCommon 8.35 does: Transform by a
     mirror turns a brep's or a mesh's faces against its definition's, Flip turns them back"""

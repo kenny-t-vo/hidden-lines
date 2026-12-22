@@ -4141,16 +4141,20 @@ hl_lint_ = hlc_.lint_rows([
     'warning double     DETAIL / DETAIL: two lines run side by side under 0.6 pt apart for 8.3 pt near (184.1, 998.9)',
     'error near-miss  CUT: line end 0.120 pt from other linework at (28.35, 10.0)',
     'warning frobnicate  X: something new at (1.0, 2.0)',
-    '0 errors, 4 warnings'], k=28.35, h_pt=100.0)
+    'warning jog        CUT: 2 × 0.85 pt step at (28.35, 10.0), (56.7, 10.0)',
+    '0 errors, 5 warnings'], k=28.35, h_pt=100.0)
 ok([(r_['short'], len(r_['places'])) for r_ in hl_lint_]
-   == [('Line stops short', 1), ('Lines side by side (2)', 2), ('Frobnicate', 1)]
+   == [('Line stops short', 1), ('Lines side by side (2)', 2), ('Frobnicate', 1), ('Small step in an outline', 2)]
    and hl_lint_[0]['places'] == [(1.0, 90.0 / 28.35)] and 'Merge close lines' in hl_lint_[1]['fix']
    and hl_lint_[2]['say'] == 'X: something new at (1.0, 2.0)',
    f'hl: what the drawing\'s check finds is a row a kind, errors first, each place once and where it lies in the '
    f'drawing as added to the model, in plain words with what to do: {[(r_["short"], r_["places"]) for r_ in hl_lint_]}')
-ok([hlc_.where(r_) for r_ in hl_lint_[:2] + hl_rows_[:2]]
-   == ['1 place in the drawing', '2 places in the drawing', '1 object', '2 objects'],
-   'hl: the results window says where a row is: objects in the model, or places in the drawing')
+ok([hlc_.where(r_) for r_ in hl_lint_[:2] + hl_lint_[3:] + hl_rows_[:2]]
+   == ['1 place in the drawing', '2 places in the drawing', '2 places in the drawing', '1 object', '2 objects'],
+   'hl: the results window says where a row is: objects in the model, or places in the drawing, two for one finding that '
+   'gives two')
+ok(hlc_.where(hlc_.lint_rows(['warning gap        7 more: BUILTINS 2.28 pt; TEXTURE 0.85 pt; and 5 others'], k=28.35, h_pt=100.0)[0]) == 'in the drawing',
+   'hl: a finding that names no place gives no number of them')
 hl_mem_ = [hlc_.memory_problem(t_, s_, 1500, 972, g_) for t_, s_, g_ in ((6837591, 116333, 8.0), (6837591, 116333, 16.0),
                                                                           (100, 10, None), (6837591, 116333, None))]
 ok(abs(hlc_.need_gb(6837591, 116333, 1500 * 972) - 6.7) < 0.1 and hl_mem_[0] and '6,837,591 triangles,' in hl_mem_[0]

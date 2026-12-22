@@ -758,6 +758,15 @@ LINT = dict(
          'Delete one in the drawing if it matters, or a duplicate object in the model.'),
         ('double', 'Lines side by side', 'Two lines run under 0.6 pt apart, which prints as one thick line.',
          'Tick Merge close lines and draw again, or delete one in the drawing.'),
+        ('jog', 'Small step in an outline', 'An outline steps sideways by about a point or less, which reads as a slip.',
+         'Line up the two faces in the model and draw again.'),
+        ('gap', 'Lines stop short alike', 'Many lines stop the same small distance before another, so a thin gap shows.',
+         'Carry them to the line they stop before, in the model or the drawing.'),
+        ('open', 'Pattern ends on nothing', 'A pattern of lines ends in a row where no line holds it.',
+         'Draw its edge, or carry the pattern to one.'),
+        ('setback', 'Pattern stops before its edge', 'A pattern of lines ends in a row a little before the edge beside it.',
+         'Carry the pattern to its edge.'),
+        ('covered', 'Line under a heavier one', 'A line lies inside a heavier one and does not show.', ''),
         ('weight', 'Line weight off its layer', 'A line\'s weight differs from the weight its layer is drawn at.',
          'HL\'s error, not the model\'s: report it with the drawing\'s folder.'),
         ('colour', 'Colour off the standard', 'A line\'s colour is not one of the house standard\'s.', ''),
@@ -767,9 +776,13 @@ AT = re.compile(r'\((-?[\d.]+), (-?[\d.]+)\)')
 
 
 def where(row):
-    """the results window's Where: the objects a row selects, or the places in the drawing a lint row does"""
-    n = len(row['issues']) if row['kind'] == 'lint' else len(row['objects'])
-    return ('%d place%s in the drawing' if row['kind'] == 'lint' else '%d object%s') % (n, '' if n == 1 else 's')
+    """the results window's Where: the objects a row selects, or the places in the drawing a lint row does, with
+    no number where it names none"""
+    lint = row['kind'] == 'lint'
+    n = len(set(at for text in row['issues'] for at in AT.findall(text))) if lint else len(row['objects'])
+    if lint and not n:
+        return 'in the drawing'
+    return ('%d place%s in the drawing' if lint else '%d object%s') % (n, '' if n == 1 else 's')
 
 
 def lint_rows(lines, k=None, h_pt=None):
@@ -791,10 +804,8 @@ def lint_rows(lines, k=None, h_pt=None):
         if text in r['issues']:
             continue
         r['issues'].append(text)
-        p = AT.findall(text)
-        if p and k:
-            x, y = float(p[-1][0]), float(p[-1][1])
-            r['places'].append((x / k, (h_pt - y) / k))
+        if k:                                          # a fault that repeats is one line with its worst places
+            r['places'] += [(float(x) / k, (h_pt - float(y)) / k) for x, y in AT.findall(text)]
     for r in rows:
         n = len(r['issues'])
         r['short'] += '' if n == 1 else ' (%d)' % n

@@ -7,17 +7,31 @@ errors (exit 1)
   near-miss    a line end that stops short of, or overshoots onto, other linework by a hair:
                farther than lint.touch_mm (model) and nearer than lint.near_pt (paper); a path's own stretch
                until it first leaves the circle of near_pt round the end is not other linework
-warnings
+warnings, the worst of each of the first five kinds, then the second of each; what repeats is one line with its count
+and the worst places, and what is past five lines of a kind is named in one more. Planting and shadow come after drawn
+edges. A line gives places no line above it names; one whose places its own kind has all named goes with those past five,
+and in the first ten lines one whose places other kinds have all named says so in their stead
+  jog          in a cut or outline path, a step of 0.05 to 1.2 pt between two edges that carry on in one direction
+  gap          line ends of a layer that stop one distance, under 3 pt, short of another layer's lines, or of other lines
+               of their own, more often than chance would have them
+  double       two lines running side by side for 3 pt or more, under lint.double_pt between their middles or with under
+               0.24 pt of white between their strokes, summed over the stretches of the pair that do (a line against
+               itself too), the lesser standing out of the heavier by over 0.1 pt (the fringe); by what shows, the run's
+               length times how far the white has closed or, once it has, times how much the two are wider than the
+               heavier alone. A stroke's width is what prints: a DXF's lineweight, an SVG's widened by its transform. A hidden-line
+               drawing is measured between the lines' middles alone, from
+               lint.touch_mm to lint.double_pt apart, and one that keeps its doubles (its <desc> says doubles: kept, its
+               DXF's KIT_DOUBLES) has them counted in one warning
+  open         three or more neighbouring lines of a pattern (a fine layer, shadows left out) ending on one straight line
+               with no line there
+  setback      the same, with a line running parallel up to 3 pt ahead of them
+  duplicate    straight segments lying on top of each other, but a heavier cut drawn over a lighter cut's edge
+  covered      pairs side by side as for a double, the lesser stroke inside the heavier or out of it by 0.1 pt at most
   stray        a path shorter than lint.min_len_pt on paper
-  duplicate    two straight segments lying on top of each other, but a heavier cut drawn over a lighter cut's edge
-  double       two lines running side by side between lint.touch_mm and lint.double_pt apart on paper, which print
-               as one heavier line, for 3 pt or more summed over the pair (a line against itself too); five reported
-               for a pair of layers, the rest counted; in a hidden-line drawing that keeps its doubles (its <desc>
-               says doubles: kept, its DXF's KIT_DOUBLES), counted in one warning, as the model has them
   beside       in a hidden-line drawing (doubles kept or simplified), a line end within near_pt of lines that each run
                within 20 degrees of its own and lie to its side, not ahead: the model's double or converging line,
                counted in one warning, not a near miss
-  weight       a stroke weight that is not the one the layer's role sets at this scale, or its sublayer's data-weight
+  weight       a stroke weight, in any direction the path runs, that is not the one the layer's role sets at this scale, or its sublayer's data-weight
                (a band name or pt) where a group inside the layer carries one (SVG)
   colour       a stroke or fill that is not a token colour (SVG); on a word sheet the word rules check colour
   label        a label box crossing linework (a label with a knockout, data-knockout in the SVG, crosses only
@@ -42,20 +56,26 @@ word (reported, not applied). Dimensions, marks, text and non-printing layers ar
 line-end checks. Paths marked data-free-ends="true" carry deliberate mark or visibility stops,
 not structural joins; their ends are skipped, but their weights and linework are checked.
 SVG styles come from attributes, class rules in <style>, then style attributes;
-a length in px is a user unit.
+a length in px is a user unit. Curves in an SVG are flattened to within 0.002 pt.
 """
 import json, math, re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from statistics import median
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from .project import load, PT_PER_MM, UNIT_MM
 
 LINE_ROLES = {'cut', 'outline', 'accent', 'medium', 'light', 'fine', 'hidden', 'projection', 'existing', 'boundary', 'context'}
 TAG = re.compile(r'\{([a-z]+)\}')
+NUMBER = r'[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?'
+POINT = r'-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?'
 
 
 class Path2:
     """one drawn thing on paper: straight segments, whether closed, where it came from, the clip it prints through"""
+    curved = False                                      # flattened from a curve, to curve_tol
+    uneven = None                                       # (the width as written, a b c d of its transform) where it scales unevenly
     def __init__(self, layer, segs, closed, kind, src, width=None, stroke=None, fill=None, clip=None, want=None, free_ends=False):
         self.free_ends = free_ends
         self.layer, self.segs, self.closed, self.kind, self.src = layer, segs, closed, kind, src
@@ -69,6 +89,14 @@ class Path2:
 
     def length(self):
         return sum(math.dist(a, b) for a, b in self.segs)
+
+    def wide(self, s, t):
+        """the stroke's width on paper, pt, where it runs from s to t: a transform scales it across that direction"""
+        if not self.uneven:
+            return DEFAULT_WIDTH if self.width is None else self.width
+        w, (a, b, c, d) = self.uneven
+        x, y = t[0] - s[0], t[1] - s[1]
+        return w * math.hypot(d * x - c * y, a * y - b * x) / math.hypot(x, y)
 
 
 # ---------------------------------------------------------------- readers
@@ -91,7 +119,7 @@ def _mat_mul(a, b):
 def _parse_transform(s):
     m = (1, 0, 0, 1, 0, 0)
     for name, args in re.findall(r'(\w+)\s*\(([^)]*)\)', s or ''):
-        v = [float(x) for x in re.split(r'[\s,]+', args.strip()) if x]
+        v = [float(x) for x in re.findall(NUMBER, args)]
         if name == 'matrix':
             t = tuple(v)
         elif name == 'translate':
@@ -115,9 +143,14 @@ def _ap(m, p):
     return (m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5])
 
 
-def _arc_pts(x1, y1, rx, ry, phi, fa, fs, x2, y2, n=12):
+def _arc_count(radius, tol, sweep=math.tau):
+    # the ellipse is a contraction of the circle on its longer axis
+    return max(1, math.ceil(abs(sweep) / (4 * math.asin(math.sqrt(min(1, tol / (2 * radius)))))))
+
+
+def _arc_pts(x1, y1, rx, ry, phi, fa, fs, x2, y2, n=12, tol=None):
     """svg endpoint arc to points (spec F.6.5)"""
-    if rx == 0 or ry == 0:
+    if rx == 0 or ry == 0 or (x1 == x2 and y1 == y2):
         return [(x2, y2)]
     cp, sp = math.cos(math.radians(phi)), math.sin(math.radians(phi))
     dx, dy = (x1 - x2) / 2, (y1 - y2) / 2
@@ -137,6 +170,8 @@ def _arc_pts(x1, y1, rx, ry, phi, fa, fs, x2, y2, n=12):
         dt -= 2 * math.pi
     elif fs and dt < 0:
         dt += 2 * math.pi
+    if tol:
+        n = _arc_count(max(rx, ry), tol, dt)
     out = []
     for i in range(1, n + 1):
         t = t1 + dt * i / n
@@ -145,9 +180,12 @@ def _arc_pts(x1, y1, rx, ry, phi, fa, fs, x2, y2, n=12):
     return out
 
 
-def _path_subpaths(d):
+def _path_subpaths(d, tol=None):
     """svg path data to [(points, closed)], curves sampled"""
-    toks = re.findall(r'[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?', d)
+    if tol and d.startswith('M ') and re.fullmatch(f'M {POINT}(?: L {POINT})+', d):
+        return [([tuple(map(float, xy.split(','))) for xy in d[2:].split(' L ')], False)]
+    previous, control = None, None
+    toks = re.findall('[MmLlHhVvCcSsQqTtAaZz]|' + NUMBER, d)
     i, cmd, cur, start, subs, pts = 0, None, (0.0, 0.0), (0.0, 0.0), [], []
 
     def flush(closed):
@@ -161,6 +199,7 @@ def _path_subpaths(d):
                 flush(True)
                 pts.clear()
                 cur = start
+                previous = None
                 continue
         rel = cmd.islower()
         c = cmd.upper()
@@ -174,7 +213,7 @@ def _path_subpaths(d):
             cur = start = (x, y)
             pts.append(cur)
             cmd = 'l' if rel else 'L'
-        elif c in 'LT':
+        elif c == 'L' or (c == 'T' and not tol):
             x, y = float(toks[i]), float(toks[i + 1])
             i += 2
             cur = (cur[0] + x, cur[1] + y) if rel else (x, y)
@@ -189,18 +228,29 @@ def _path_subpaths(d):
             i += 1
             cur = (cur[0], cur[1] + y if rel else y)
             pts.append(cur)
-        elif c in 'CSQ':
-            n = {'C': 6, 'S': 4, 'Q': 4}[c]
+        elif c in 'CSQT':
+            n = {'C': 6, 'S': 4, 'Q': 4, 'T': 2}[c]
             v = [float(t) for t in toks[i:i + n]]
             i += n
             if rel:
                 v = [v[j] + (cur[0] if j % 2 == 0 else cur[1]) for j in range(n)]
             ctrl = [(v[j], v[j + 1]) for j in range(0, n - 2, 2)]
             end = (v[-2], v[-1])
-            p0 = cur
-            ctrls = [p0] + ctrl + [end]
-            for s in range(1, 9):
-                t = s / 8
+            steps = 8
+            if tol:
+                if c in 'ST':
+                    reflect = previous in (('C', 'S') if c == 'S' else ('Q', 'T'))
+                    ctrl.insert(0, (2 * cur[0] - control[0], 2 * cur[1] - control[1]) if reflect else cur)
+                control = ctrl[-1]
+                # linear interpolation error <= max |B''| / (8 * steps²), bounded by the second derivative's controls
+                points = [cur] + ctrl + [end]
+                degree = len(points) - 1
+                bend = max(math.hypot(a[0] - 2 * b[0] + z[0], a[1] - 2 * b[1] + z[1])
+                           for a, b, z in zip(points, points[1:], points[2:]))
+                steps = max(1, math.ceil(math.sqrt(degree * (degree - 1) * bend / (8 * tol))))
+            ctrls = [cur] + ctrl + [end]
+            for s in range(1, steps + 1):
+                t = s / steps
                 q = ctrls
                 while len(q) > 1:
                     q = [((1 - t) * a[0] + t * b[0], (1 - t) * a[1] + t * b[1]) for a, b in zip(q, q[1:])]
@@ -212,10 +262,11 @@ def _path_subpaths(d):
             i += 7
             if rel:
                 x, y = cur[0] + x, cur[1] + y
-            pts.extend(_arc_pts(cur[0], cur[1], abs(rx), abs(ry), phi, int(fa), int(fs), x, y))
+            pts.extend(_arc_pts(cur[0], cur[1], abs(rx), abs(ry), phi, int(fa), int(fs), x, y, tol=tol))
             cur = (x, y)
         else:
             i += 1
+        previous = c
     flush(False)
     return subs
 
@@ -246,7 +297,7 @@ def _style(el, inherited, classes=None):
 
 def _len(v):
     """an svg length in user units: a bare number or px; None for any other unit"""
-    m = re.fullmatch(r'\s*([-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)(?:px)?\s*', str(v))
+    m = re.fullmatch(rf'\s*({NUMBER})(?:px)?\s*', str(v))
     return float(m.group(1)) if m else None
 
 
@@ -279,7 +330,7 @@ def _text_box(at, w, cap, fx, fy, rot):
     return [(at[0] + dx * c + dy * s, at[1] - dx * s + dy * c) for dx, dy in ((x0, top), (x1, top), (x1, base), (x0, base))]
 
 
-def read_svg(path):
+def read_svg(path, *, curve_tol=None):
     root = ET.parse(path).getroot()
     ns = lambda tag: tag.split('}')[-1]
     meta = {}
@@ -304,7 +355,8 @@ def read_svg(path):
 
     def walk(el, m, style, layer, clip=None, want=None):
         tag = ns(el.tag)
-        m = _mat_mul(m, _parse_transform(el.get('transform')))
+        if el.get('transform'):
+            m = _mat_mul(m, _parse_transform(el.get('transform')))
         style = _style(el, style, classes)
         ref = re.fullmatch(r'\s*url\(#([^)]+)\)\s*', el.get('clip-path') or '')
         if ref and ref.group(1) in clips:
@@ -328,12 +380,17 @@ def read_svg(path):
             return
         w = _len(style.get('stroke-width'))
         sub = []
+        tol = curve_tol
+        if tol and m[:4] != (1, 0, 0, 1):
+            # largest singular value: paper points per user unit under the full transform
+            a, b, c, d = m[:4]
+            tol /= (math.hypot(a + d, b - c) + math.hypot(a - d, b + c)) / 2 or 1
         if tag == 'path':
-            sub = _path_subpaths(el.get('d', ''))
+            sub = _path_subpaths(el.get('d', ''), tol)
         elif tag == 'line':
             sub = [([(float(el.get('x1', 0)), float(el.get('y1', 0))), (float(el.get('x2', 0)), float(el.get('y2', 0)))], False)]
         elif tag in ('polyline', 'polygon'):
-            v = [float(x) for x in re.split(r'[\s,]+', (el.get('points') or '').strip()) if x]
+            v = [float(x) for x in re.findall(NUMBER, el.get('points') or '')]
             sub = [([(v[j], v[j + 1]) for j in range(0, len(v) - 1, 2)], tag == 'polygon')]
         elif tag == 'rect':
             if _percent(el):                            # a page background sized in percent, as previews write
@@ -345,7 +402,8 @@ def read_svg(path):
             cx, cy = float(el.get('cx', 0)), float(el.get('cy', 0))
             rx = float(el.get('r') or el.get('rx') or 0)
             ry = float(el.get('r') or el.get('ry') or 0)
-            sub = [([(cx + rx * math.cos(2 * math.pi * i / 24), cy + ry * math.sin(2 * math.pi * i / 24)) for i in range(24)], True)]
+            n = max(3, _arc_count(max(rx, ry), tol)) if tol and max(rx, ry) > 0 else 24
+            sub = [([(cx + rx * math.cos(math.tau * i / n), cy + ry * math.sin(math.tau * i / n)) for i in range(n)], True)]
         elif tag == 'text':
             if el.get('data-knockout') == 'halo':          # a label's paper halo, not a label
                 return
@@ -358,17 +416,24 @@ def read_svg(path):
             corners = [_ap(m, p) for p in ((x0, y - 0.7 * size), (x0 + wdt, y - 0.7 * size), (x0 + wdt, y), (x0, y))]
             texts.append(dict(layer=layer, text=txt, box=corners, masks=el.get('data-knockout') is not None))
             return
+        curved = bool(tol) and (tag in ('circle', 'ellipse') or bool(re.search('[CcSsQqTtAa]', el.get('d', ''))))
         for pts, closed in sub:
-            pts = [_ap(m, p) for p in pts]
+            if m != (1, 0, 0, 1, 0, 0):
+                pts = [_ap(m, p) for p in pts]
             if closed and pts[0] != pts[-1]:
                 pts = pts + [pts[0]]
             segs = [(a, b) for a, b in zip(pts, pts[1:]) if a != b]
-            if clip:                                    # only what prints through the clip is checked
+            if clip and not all(clip[0] <= x <= clip[2] and clip[1] <= y <= clip[3] for x, y in pts):
                 segs = [s for s in (_clip_seg(a, b, clip) for a, b in segs) if s and s[0] != s[1]]
             if segs:
                 scale_m = math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
                 paths.append(Path2(layer, segs, closed, tag, el.get('id', ''), w * scale_m if w is not None else None,
                                    style.get('stroke'), style.get('fill'), clip, want, el.get('data-free-ends') == 'true'))
+                paths[-1].curved = curved
+                a, b, c, d = m[:4]
+                even = sorted((math.hypot(a + d, b - c), math.hypot(a - d, b + c)))     # the lesser is 0 at one scale both ways
+                if w is not None and even[0] > 1e-9 * even[1]:
+                    paths[-1].uneven = w, m[:4]
         for ch in el:
             walk(ch, m, style, layer, clip, want)
 
@@ -394,8 +459,16 @@ def read_dxf(path, scale):
     paths, texts, unread = [], [], defaultdict(int)
     P = lambda v: (v[0] * k, -v[1] * k)
 
-    def add(e, lay):
+    def weight(e, lay, block):
+        # hundredths of a mm on paper; -1 by layer, -2 by block, -3 the default, 0.25 mm in AutoCAD
+        lw = e.dxf.lineweight
+        if lw == -1:
+            lw = doc.layers.get(lay).dxf.lineweight if lay in doc.layers else -3
+        return block if lw == -2 else (25 if lw < 0 else lw) / 100 * PT_PER_MM
+
+    def add(e, lay, block=0.25 * PT_PER_MM):
         t = e.dxftype()
+        first = len(paths)
         if t == 'LINE':
             paths.append(Path2(lay, [(P(e.dxf.start), P(e.dxf.end))], False, t, e.dxf.handle))
         elif t in ('LWPOLYLINE', 'SPLINE', 'ELLIPSE'):
@@ -442,9 +515,12 @@ def read_dxf(path, scale):
             texts.append(dict(layer=lay, text=txt, box=_text_box(P(at), wdt, 0.7 * h, fx, fy, rot)))
         elif t == 'INSERT':
             for v in e.virtual_entities():
-                add(v, lay if v.dxf.layer == '0' else v.dxf.layer)     # a block's layer-0 contents take the insert's layer
+                add(v, lay if v.dxf.layer == '0' else v.dxf.layer, weight(e, lay, block))  # a block's layer-0 contents take the insert's layer
+            return
         elif t != 'HATCH':
             unread[t] += 1
+        for p in paths[first:]:
+            p.width = weight(e, lay, block)
 
     for e in doc.modelspace():
         add(e, e.dxf.layer)
@@ -534,10 +610,23 @@ def check(data, t):
     grid = defaultdict(list)
     for pi, p in enumerate(lines):
         for si, (a, b) in enumerate(p.segs):
-            for gx in range(int(min(a[0], b[0]) // cell) - 1, int(max(a[0], b[0]) // cell) + 2):
-                for gy in range(int(min(a[1], b[1]) // cell) - 1, int(max(a[1], b[1]) // cell) + 2):
-                    grid[(gx, gy)].append((pi, si))
+            item = pi, si
+            gx, gy = math.floor(a[0] / cell), math.floor(a[1] / cell)
+            if gx == math.floor(b[0] / cell) and gy == math.floor(b[1] / cell):
+                grid[gx, gy].append(item)
+            else:
+                for key in _cells(a, b, cell):
+                    grid[key].append(item)
 
+    def nearby(a, b, pad=0):
+        seen = set()
+        for key in _cells(a, b, cell, pad):
+            for item in grid.get(key, ()):
+                if item not in seen:
+                    seen.add(item)
+                    yield item
+
+    gaps = defaultdict(list)
     # near misses
     beside = []                                         # in a hidden-line drawing, ends beside the line they run along
     for pi, p in enumerate(lines):
@@ -553,13 +642,16 @@ def check(data, t):
                 if math.dist(e, p.segs[si][1] if ei == 0 else p.segs[si][0]) >= near:
                     break
             best, near_segs = None, []
-            for qi, si in grid.get((int(e[0] // cell), int(e[1] // cell)), []):
+            clear = True
+            for qi, si in nearby(e, e, near):
                 if qi == pi and (abs(si - own) <= 1 or si in itself):
                     continue
                 if data.get('doubles') and ((roles.get(p.layer) == 'hidden') != (roles.get(lines[qi].layer) == 'hidden')):
                     continue
                 a, b = lines[qi].segs[si]
                 dd = _seg_dist(e, a, b)
+                if qi != pi and dd <= near:
+                    clear = False
                 best = dd if best is None or dd < best else best
                 if dd < near:
                     near_segs.append((a, b))
@@ -568,54 +660,77 @@ def check(data, t):
                     beside.append(e)
                     continue
                 found.append(('error', 'near-miss', f'{p.layer}: line end {best:.3f} pt from other linework at {_fmt(e)}', e))
+            if clear:
+                q = p.segs[own][1 - ei]
+                length = math.dist(e, q)
+                if not length:
+                    continue
+                u = (e[0] - q[0]) / length, (e[1] - q[1]) / length
+                far = e[0] + AHEAD * u[0], e[1] + AHEAD * u[1]
+                first, widest = math.inf, 0
+                for qi, si in nearby(e, far):
+                    if qi != pi:
+                        distance, width = _ray(e, u, *lines[qi].segs[si], length), lines[qi].wide(*lines[qi].segs[si])
+                        # of lines lying on each other, the heaviest is the one seen
+                        if distance < first - touch or (distance <= first + touch and width > widest):
+                            first, widest, other = distance, width, lines[qi].layer
+                if first <= AHEAD:
+                    gaps[p.layer, other].append((first, e))
+    named = [(at, None) for *_, at in found[:FIRST]]    # places told so far, and the kind of finding there
+
+    def tell(kind, pts, say, most=PLACES, drop=False):
+        """add a finding by the first of its places, worst first, that no line above names; one with none left says so in
+        the first lines, and with drop is left out, False, where a line of its own kind has told of it"""
+        got = []
+        for i, p in enumerate(pts):
+            if all(math.dist(p, q) > PLACE for q, _ in named) and all(math.dist(p, pts[j]) > PLACE for j in got):
+                got.append(i)
+                if len(got) == most:
+                    break
+        if not got and drop and any(k == kind and math.dist(pts[0], q) <= PLACE for q, k in named):
+            return False
+        if not got and len(found) >= FIRST:
+            got = [0]
+        at = [pts[i] for i in got]
+        named.extend((p, kind) for p in at)
+        found.append(('warning', kind, say(_places(at) if at else 'a place named above', got[0] if got else 0), at[0] if at else pts[0]))
+        return True
+
     if beside:
         found.append(('warning', 'beside', f'{len(beside)} line ends lie beside a line their own runs along, as the model has '
                       f'them: a hidden-line drawing keeps them', beside[0]))
 
-    # strays
-    for p in lines:
-        if p.length() < minlen:
-            found.append(('warning', 'stray', f'{p.layer}: {p.kind} {p.length():.3f} pt long at {_fmt(p.segs[0][0])}', p.segs[0][0]))
-
-    # duplicates: straight segments on the same line overlapping
-    buckets = defaultdict(list)
-    for pi, p in enumerate(lines):
-        for (a, b) in p.segs:
-            if a > b:
-                a, b = b, a
-            L = math.dist(a, b)
-            if L < minlen:
-                continue
-            ang = round(math.atan2(b[1] - a[1], b[0] - a[0]) % math.pi, 3)   # one axis for the bucket: on each
-            nx, ny = -math.sin(ang), math.cos(ang)     # segment's own, two meeting end to end 900 pt out overlapped 0.24 pt
-            off = a[0] * nx + a[1] * ny
-            ux, uy = math.cos(ang), math.sin(ang)
-            s0, s1 = sorted((a[0] * ux + a[1] * uy, b[0] * ux + b[1] * uy))
-            buckets[(ang, round(off, 1))].append((s0, s1, pi, a))
-    seen = set()
-    for key, segs in buckets.items():
-        segs.sort()
-        for i in range(len(segs)):
-            for j in range(i + 1, len(segs)):
-                if segs[j][0] >= segs[i][1] - minlen:
+    by_kind = defaultdict(list)
+    for kind, *group in (*_jogs(lines, roles), *_spikes(gaps, near), *_edge_groups(_edges(lines, roles, nearby)),
+                         *doubles(lines, t['lint']['double_pt'], minlen, touch, kept=data.get('doubles') == 'kept',
+                                  roles=roles, model=bool(data.get('doubles')))):
+        by_kind[kind].append(group)
+    # the worst of each kind, then the second of each; what prints as one line comes after
+    kinds = 'jog', 'gap', 'double', 'open', 'setback'
+    waiting, more = {kind: list(by_kind[kind]) for kind in kinds}, defaultdict(list)
+    for _ in range(EXAMPLES):
+        for kind in kinds:
+            while waiting[kind]:
+                label, pts, say = waiting[kind].pop(0)
+                if tell(kind, pts, say, drop=True):
                     break
-                if segs[i][2] == segs[j][2] and lines[segs[i][2]].closed:
-                    continue
-                li_, lj_ = lines[segs[i][2]], lines[segs[j][2]]
-                if roles.get(li_.layer) == 'cut' and roles.get(lj_.layer) == 'cut' and (li_.width or 0.0) != (lj_.width or 0.0) \
-                        and ((li_.width or 0.0) > (lj_.width or 0.0)) == (segs[i][2] > segs[j][2]):
-                    continue                           # a heavier cut drawn over a lighter one's edge: the print is the same
-                ov = min(segs[i][1], segs[j][1]) - segs[j][0]
-                tag = (key, round(segs[j][0], 1))
-                if ov > minlen and tag not in seen:
-                    seen.add(tag)
-                    found.append(('warning', 'duplicate', f'{lines[segs[i][2]].layer} / {lines[segs[j][2]].layer}: '
-                                  f'{ov:.2f} pt of overlapping line at {_fmt(segs[j][3])}', segs[j][3]))
+                more[kind].append(label)
+    for kind in kinds:
+        names = more[kind] + [label for label, _, _ in waiting[kind]]
+        if names:
+            found.append(('warning', kind, f'{len(names)} more: ' + '; '.join(names[:MORE]) +
+                          (f'; and {len(names) - MORE} others' if len(names) > MORE else ''), by_kind[kind][-1][1][0]))
+    for kind in ('duplicate', 'covered'):
+        for _, pts, say in by_kind[kind]:
+            tell(kind, pts, say, most=1)
 
-    double_sets = [[p for p in lines if (roles.get(p.layer) == 'hidden') == hidden] for hidden in (False, True)] if data.get('doubles') else [lines]
-    for paths in double_sets:
-        found += doubles(paths, t['lint']['double_pt'], minlen, touch, kept=data.get('doubles') == 'kept')
+    strays = sorted((p for p in lines if p.length() < minlen), key=Path2.length)
+    if strays:
+        first = lambda p: f'{p.layer}: {p.kind} {p.length():.3f} pt long at '
+        tell('stray', [p.segs[0][0] for p in strays], lambda at, i:
+             (f'{len(strays)} paths, the shortest{_rest(i)} ' if len(strays) > 1 else '') + first(strays[i]) + at)
 
+    repeats = defaultdict(list)                         # (kind, message) -> where
     # weights and colours (svg)
     if data['units'] == 'pt' and data['scale']:
         hexes = {c['hex'].lower() for n, c in t['colors'].items() if not n.startswith('_')}
@@ -637,11 +752,15 @@ def check(data, t):
                             want = t.weight(t['roles'][r]['weight'], data['scale'])
             except KeyError:
                 pass
-            if want and p.width and p.stroke not in (None, 'none') and abs(p.width - want) > 0.011 and r in LINE_ROLES:
-                found.append(('warning', 'weight', f'{p.layer}: {p.width:g} pt where {r} is {want:g} pt at 1:{data["scale"]:g}', p.segs[0][0]))
+            if want and p.width and p.stroke not in (None, 'none') and r in LINE_ROLES:
+                # an uneven scale prints each direction of a path at its own width: the one farthest off is told
+                width, at = max(((round(p.wide(*s), 3) if p.uneven else p.width, s[0]) for s in (p.segs if p.uneven else p.segs[:1])),
+                                key=lambda w: abs(w[0] - want))
+                if abs(width - want) > 0.011:
+                    repeats['weight', f'{p.layer}: {width:g} pt where {r} is {want:g} pt at 1:{data["scale"]:g}'].append(at)
             for c in (p.stroke, p.fill):
                 if c and c.startswith('#') and _hex6(c) not in hexes:
-                    found.append(('warning', 'colour', f'{p.layer}: {c} is not a token colour', p.segs[0][0]))
+                    repeats['colour', f'{p.layer}: {c} is not a token colour'].append(p.segs[0][0])
 
     # labels crossing linework; a label with a knockout masks the layers under its own
     order = data.get('order') or {}
@@ -665,7 +784,12 @@ def check(data, t):
             if hit:
                 break
         if hit:
-            found.append(('warning', 'label', f'"{tx["text"]}" on {tx["layer"]} crosses {hit}', box[0]))
+            repeats['label', f'"{tx["text"]}" on {tx["layer"]} crosses {hit}'].append(box[0])
+    for (kind, msg), pts in sorted(repeats.items(), key=lambda kv: -len(kv[1])):
+        if len(pts) > 1:
+            tell(kind, pts, lambda at, _: f'{msg}, {len(pts)} times, at {at}')
+        else:
+            found.append(('warning', kind, msg, pts[0]))
 
     if data.get('unread'):
         notes.append(('unread', 'not read, so not checked: ' + ', '.join(f'{n} {k}' for k, n in sorted(data['unread'].items()))))
@@ -674,9 +798,311 @@ def check(data, t):
     return found
 
 
-DOUBLE_DEG = 5           # segments within this of parallel can run side by side
-DOUBLE_RUN = 3.0         # pt of side-by-side run, summed over a pair of paths, before it is reported (mark_len)
-DOUBLE_EACH = 5          # reports for one pair of layers before the rest are counted in one line
+DOUBLE_DEG = 5           # hidden-line simplification and overlapping segments
+DOUBLE_RUN = 3.0         # pt summed over a pair of paths
+WHITE = 0.24             # pt, two dots at 600 dpi
+FRINGE = 0.1             # pt of the lesser stroke standing out
+DEFAULT_WIDTH = 0.25     # pt when no width was supplied
+PARALLEL_DEG = 2
+DUPLICATE_OFF = 0.05     # pt, two lines read as one
+JOG_MIN, JOG_MAX = 0.05, 1.2
+JOG_RATIO, JOG_RUN, JOG_DEG = 2, 3, 60
+AHEAD = 3.0
+ROUNDED = 0.015          # pt, the most that coordinates written to 0.01 pt move one point from another
+GAP_BIN, GAP_SIDE, GAP_LEAST = 2 * ROUNDED, 12, 6    # pt, windows either side, ends
+GAP_FLOOR, GAP_CHANCE = 0.5, 1e-6
+GAP_MERGE = 0.05         # pt
+RAY_LEAST = 2.0          # pt, a line's length below which its rounded ends turn it no further
+JOG_ALIKE, EDGE_ALIKE = 2 * ROUNDED, 0.1             # pt between steps, or setbacks, read as one
+EDGE_PITCH, EDGE_LEAST = 24.0, 3
+EDGE_LINE, EDGE_CLIP = 2.0, 0.1
+EDGE_STRAIGHT, EDGE_BOUND = 0.08, 0.35
+EDGE_CONTINUE, EDGE_SINE = 0.3, 0.02
+EDGE_ACROSS, EDGE_SLOPE = 0.25, 3
+EDGE_ROW = 2 * ROUNDED   # pt across, ends of one line
+EDGE_DIRECTION = 400     # pt per unit difference of direction
+EDGE_PARALLEL = 0.1      # sine
+CURVE_TOL = 0.002        # pt on paper
+CHORD_TOL = 0.02         # pt, a flattened curve's chords in the search for doubles
+EXAMPLES = 5             # groups printed of a kind
+PLACES = 3               # places given for a group
+MORE = 8                 # names in one line before the rest are counted
+FIRST = 10               # lines no place is named twice in
+PLACE = 6.0              # pt, nearer than which two findings are in one place
+SOFT = re.compile(r'(^|[^A-Z])(SHADOWS?|PLANT(S|ING)?|TREES?|CROWNS?|SHRUBS?)([^A-Z]|$)')     # layers told after drawn edges
+
+
+def _soft(layer):
+    return bool(SOFT.search((layer or '').upper()))
+
+
+def _cells(a, b, cell, pad=0.0):
+    """cells met by a segment widened by pad on both sides, one column at a time"""
+    (x, y), (u, v) = (a, b) if a[0] <= b[0] else (b, a)
+    first, last = math.floor((x - pad) / cell), math.floor((u + pad) / cell)
+    if first == last or y == v:
+        low, high = (y, v) if y <= v else (v, y)
+        for i in range(first, last + 1):
+            for j in range(math.floor((low - pad) / cell), math.floor((high + pad) / cell) + 1):
+                yield i, j
+        return
+    slope = (v - y) / (u - x) if u != x else 0
+    for i in range(first, last + 1):
+        left, right = i * cell - pad, (i + 1) * cell + pad
+        p = y if left <= x else y + (left - x) * slope
+        q = v if right >= u else y + (right - x) * slope
+        if p > q:
+            p, q = q, p
+        for j in range(math.floor((p - pad) / cell), math.floor((q + pad) / cell) + 1):
+            yield i, j
+
+
+def _jogs(lines, roles):
+    groups = defaultdict(list)
+    carry, turn = math.cos(math.radians(PARALLEL_DEG)), math.cos(math.radians(JOG_DEG))
+    for p in lines:
+        if roles[p.layer] not in ('cut', 'outline'):
+            continue
+        n = len(p.segs)
+        for i in (range(n) if p.closed else range(1, n - 1)):
+            a, b = p.segs[i]
+            step = math.dist(a, b)
+            if not JOG_MIN <= step <= JOG_MAX:
+                continue
+            c, end = p.segs[i - 1]
+            start, d = p.segs[(i + 1) % n]
+            if end != a or start != b:
+                continue
+            left, right = math.dist(c, a), math.dist(b, d)
+            if min(left, right) < JOG_RATIO * step or max(left, right) < JOG_RUN:
+                continue
+            ux, uy = (a[0] - c[0]) / left, (a[1] - c[1]) / left
+            vx, vy = (d[0] - b[0]) / right, (d[1] - b[1]) / right
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            if ux * vx + uy * vy >= carry and max(abs(ux * dx + uy * dy), abs(vx * dx + vy * dy)) <= turn * step:
+                groups[p.layer].append((step, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)))
+    steps = [(layer, median(s for s, _ in hits), [at for _, at in hits]) for layer, found in groups.items()
+             for hits in _alike(found, JOG_ALIKE)]
+    for layer, step, pts in sorted(steps, key=lambda s: (-len(s[2]), -s[1])):
+        yield ('jog', f'{layer} {step:.2f} pt', pts,
+               lambda at, _, msg=f'{layer}: {len(pts)} × {step:.2f} pt step at ': msg + at)
+
+
+def _alike(hits, within):
+    """hits, each a measure first, in groups whose measures lie within one distance of the group's least; a grid of
+    rounded measures would part equal ones that round-off puts either side of a half"""
+    groups = []
+    for hit in sorted(hits, key=lambda h: h[0]):
+        if not groups or hit[0] - groups[-1][0][0] > within:
+            groups.append([])
+        groups[-1].append(hit)
+    return groups
+
+
+def _ray(e, u, a, b, length=math.inf):
+    """distance along the unit ray to segment ab, met across it or at an end near enough to it, so also a line in line;
+    the rounded ends of the line the ray carries on, length pt long, turn it the more the shorter it is"""
+    off = ROUNDED * (1 + AHEAD / max(length, RAY_LEAST))
+    (x, y), (v, w) = (a[0] - e[0], a[1] - e[1]), (b[0] - e[0], b[1] - e[1])
+    (s, p), (t, q) = sorted(((x * u[0] + y * u[1], x * u[1] - y * u[0]), (v * u[0] + w * u[1], v * u[1] - w * u[0])))
+    if t < 0:                                           # s and t are the ends' distances along it, p and q off it
+        return math.inf
+    if abs(p) <= off and (s >= 0 or abs(q) <= off):
+        return max(0, s)
+    if p * q < 0:
+        s += (t - s) * p / (p - q)
+        return s if s >= 0 else math.inf
+    return t if abs(q) <= off else math.inf
+
+
+def _rare(n, mean):
+    """Poisson upper tail, starting at n and stopping as soon as it cannot be a spike"""
+    if n <= mean:
+        return False
+    term = total = math.exp(n * math.log(mean) - mean - math.lgamma(n + 1))
+    while total < GAP_CHANCE:
+        n += 1
+        term *= mean / n
+        if total + term == total:
+            return True
+        total += term
+    return False
+
+
+def _spikes(gaps, near):
+    """distances more ends stop at than the distances around them account for; a window starts at a distance measured,
+    not on a fixed grid, which would part equal ones, and those around it stay where a gap can be, from near to AHEAD"""
+    hits = []
+    for (layer, other), values in gaps.items():
+        values = sorted(values)
+        dists = [d for d, e in values]
+        from_ = lambda d: bisect_left(dists, d)
+        middle = lambda low, high: (dists[(low + high - 1) // 2] + dists[(low + high) // 2]) / 2
+        full = [(from_(d + GAP_BIN) - i, -i) for i, d in enumerate(dists) if not i or d > dists[i - 1]]
+        found = []
+        for n, i in sorted((w for w in full if w[0] >= GAP_LEAST), reverse=True):
+            d = dists[-i]
+            at = middle(-i, n - i)
+            if any(abs(at - old) < GAP_MERGE for old in found):
+                continue
+            around = [d + j * GAP_BIN for j in range(-GAP_SIDE, GAP_SIDE + 1) if abs(j) > 1]
+            mean = median(from_(a + GAP_BIN) - from_(a) for a in around if near <= a and a + GAP_BIN <= AHEAD)
+            if _rare(n, max(GAP_FLOOR, mean)):
+                low, high = from_(at - GAP_BIN), bisect_right(dists, at + GAP_BIN)
+                found.append(at)
+                hits.append((high - low, middle(low, high), [e for _, e in values[low:high]], layer, other))
+    groups = []                                         # one setback of a layer, short of several others
+    for hit in sorted(hits, key=lambda h: (-h[0], h[1])):
+        for group in groups:
+            if group[0][3] == hit[3] and abs(group[0][1] - hit[1]) <= GAP_BIN:
+                group.append(hit)
+                break
+        else:
+            groups.append([hit])
+    for group in sorted(groups, key=lambda g: (_soft(g[0][3]) or all(_soft(h[4]) for h in g), -sum(h[0] for h in g))):
+        _, d, _, layer, other = group[0]
+        n = sum(h[0] for h in group)
+        short = other if len(group) == 1 else ', '.join(f'{h[4]} ({h[0]})' for h in group[:MORE])
+        if len(group) > MORE:
+            short += f' and {len(group) - MORE} more layers'
+        msg = f'{layer}: {n} ends stop {d:.2f} pt short of {short}, e.g. '
+        yield ('gap', f'{layer} {d:.2f} pt', [h[2][0] for h in group] + [e for h in group for e in h[2][1:]],
+               lambda at, _, msg=msg: msg + at)
+
+
+def _chains(ends):
+    """link each end to the next across its family, keeping the nearest predecessor at forks"""
+    bins = defaultdict(list)
+    for i, (x, y, ux, uy, family, pi) in enumerate(ends):
+        bins[family, math.floor(x / EDGE_PITCH), math.floor(y / EDGE_PITCH)].append(i)
+    prev, nxt = {}, {}
+    for i, (x, y, ux, uy, family, pi) in enumerate(ends):
+        gx, gy = math.floor(x / EDGE_PITCH), math.floor(y / EDGE_PITCH)
+        near = []
+        for col in range(gx - 1, gx + 2):
+            for row in range(gy - 1, gy + 2):
+                for j in bins.get((family, col, row), ()):
+                    a, b, vx, vy, _, pj = ends[j]
+                    if pi == pj:
+                        continue
+                    dx, dy = a - x, b - y
+                    across, along = dy * ux - dx * uy, abs(dx * ux + dy * uy)
+                    if across < EDGE_ACROSS or along > EDGE_SLOPE * across:
+                        continue
+                    dist = dx * dx + dy * dy
+                    if dist + EDGE_DIRECTION ** 2 * ((ux - vx) ** 2 + (uy - vy) ** 2) > EDGE_PITCH ** 2:
+                        continue
+                    near.append((across, along, j, dist))
+        if near:                                        # the next line over, and of its ends the one least along
+            least = min(near)[0]
+            _, _, j, dist = min((n for n in near if n[0] <= least + EDGE_ROW), key=lambda n: n[1:])
+            if j not in prev or dist < prev[j][0]:
+                prev[j] = dist, i
+    for j, (_, i) in prev.items():
+        nxt[i] = j
+    for i in nxt:
+        if i in prev:
+            continue
+        run = [i]
+        while run[-1] in nxt:
+            j = nxt[run[-1]]
+            if len(run) > 1:
+                x, y = ends[run[0]][:2]
+                a, b = ends[run[-1]][:2]
+                dx, dy = ends[j][0] - x, ends[j][1] - y
+                if abs(dx * (b - y) - dy * (a - x)) > EDGE_STRAIGHT * math.hypot(dx, dy):
+                    if len(run) >= EDGE_LEAST:
+                        yield run
+                    run = [run[-1]]
+            run.append(j)
+        if len(run) >= EDGE_LEAST:
+            yield run
+
+
+def _edges(lines, roles, nearby):
+    ends = []
+    for pi, p in enumerate(lines):
+        if (roles[p.layer] != 'fine' or p.closed or p.free_ends or len(p.segs) != 1 or
+                'SHADOW' in (p.layer or '').upper() or p.length() < EDGE_LINE):
+            continue
+        a, b = p.segs[0]
+        for e, q in ((a, b), (b, a)):
+            x, y = e
+            c = p.clip
+            if c and not (c[0] + EDGE_CLIP < x < c[2] - EDGE_CLIP and c[1] + EDGE_CLIP < y < c[3] - EDGE_CLIP):
+                continue
+            length = math.dist(e, q)
+            ux, uy = (x - q[0]) / length, (y - q[1]) / length
+            for j, si in nearby(e, e, EDGE_STRAIGHT):
+                if j == pi:
+                    continue
+                s, t = lines[j].segs[si]
+                if abs((t[0] - s[0]) * uy - (t[1] - s[1]) * ux) >= EDGE_SINE * math.dist(s, t):
+                    continue
+                if _seg_dist(e, s, t) <= EDGE_STRAIGHT and max((z[0] - x) * ux + (z[1] - y) * uy for z in (s, t)) > EDGE_CONTINUE:
+                    break                               # the line carries on in another tone
+            else:
+                ends.append((x, y, ux, uy, (p.layer, p.want), pi))
+
+    for run in _chains(ends):
+        pts = [ends[i][:2] for i in run]
+        mine = {ends[i][-1] for i in run}
+        _, _, ux, uy, (layer, _), _ = ends[run[0]]
+        (x, y), (a, b) = pts[0], pts[-1]
+        length = math.hypot(a - x, b - y)
+        wx, wy = (a - x) / length, (b - y) / length
+        on, offsets = 0, []
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            m = ((x0 + x1) / 2, (y0 + y1) / 2)
+            end = m[0] + ux * AHEAD, m[1] + uy * AHEAD
+            best = math.inf
+            for j, si in nearby(m, end, EDGE_BOUND):
+                if j in mine:
+                    continue
+                s, t = lines[j].segs[si]
+                d = _seg_dist(m, s, t)
+                if d <= EDGE_BOUND:
+                    on += 1
+                    break
+                if abs((t[0] - s[0]) * wy - (t[1] - s[1]) * wx) <= EDGE_PARALLEL * math.dist(s, t):
+                    if _ray(m, (ux, uy), s, t) <= AHEAD:
+                        best = min(d, best)
+            else:
+                if best < math.inf:
+                    offsets.append(best)
+        half = (len(run) - 1) / 2
+        if on >= half:
+            kind, setback = 'bounded', 0
+        elif len(offsets) >= half:
+            kind, setback = 'setback', median(offsets)
+        else:
+            kind, setback = 'open', 0
+        yield kind, length, len(run), layer, ((x + a) / 2, (y + b) / 2), setback
+
+
+def _edge_groups(edges):
+    """the open edges of a layer in one finding, and its edges set back by one distance in another, longest first"""
+    groups = defaultdict(list)
+    for kind, length, n, layer, at, d in edges:
+        if kind != 'bounded':
+            groups[kind, layer].append((d, length, n, at))
+    alike = [(kind, layer, hits) for (kind, layer), found in groups.items() for hits in _alike(found, EDGE_ALIKE)]
+    for kind, layer, hits in sorted(alike, key=lambda g: (_soft(g[1]), -sum(h[1] for h in g[2]))):
+        d = median(h[0] for h in hits)
+        hits = sorted((h[1:] for h in hits), reverse=True)
+        what = f'set back {d:.1f} pt' if d else 'open'
+
+        def say(at, i, layer=layer, hits=hits, what=what):
+            length, n, _ = hits[i]
+            if len(hits) == 1:
+                return f'{layer}: {n} lines, {length:.1f} pt edge {what} at {at}'
+            return f'{layer}: {len(hits)} edges {what}, the longest{_rest(i)} {n} lines over {length:.1f} pt, at {at}'
+        yield kind, layer or '' if not d else f'{layer} {d:.1f} pt', [h[2] for h in hits], say
+
+
+def _rest(i):
+    """after a superlative: the i-th of a finding's places is told, those before it being in the lines above"""
+    return ' of those not named above,' if i else ''
 
 
 def _end_beside(p, ei, others, deg=20.0, back=0.3):
@@ -742,58 +1168,182 @@ def _beside(s, q, gap, touch):
     return hi - lo, (ax + ux * m, ay + uy * m)
 
 
-def doubles(lines, gap, minlen, touch, kept=False):
-    """two lines running side by side between touch and gap apart on paper, which print as one heavier line: summed
-    over each pair of paths (a path against itself too, its neighbouring segments left out), reported where the run
-    reaches DOUBLE_RUN; lines that cross or meet run beside each other only for a stretch near the crossing, under
-    that. Kept (a hidden-line drawing that keeps its doubles, as the model has them), the pairs are counted in one
-    warning"""
-    cell = max(gap * 2, 1.0)
+def _chords(segs):
+    """a flattened curve on fewer chords, each within CHORD_TOL of the points it passes: a chord can go on while it
+    aims between the limits every point passed has set, and ends no nearer its start than any of them"""
+    start, end = segs[0]
+    ahead = low = high = None                           # the first aim, and the limits either side of it, radians
+    reach = 0
+    for a, b in segs[1:]:
+        r = math.dist(start, a)
+        if r > CHORD_TOL:
+            aim, slack = math.atan2(a[1] - start[1], a[0] - start[0]), math.asin(CHORD_TOL / r)
+            if ahead is None:
+                ahead, low, high = aim, -slack, slack
+            else:
+                aim = math.remainder(aim - ahead, math.tau)
+                low, high = max(low, aim - slack), min(high, aim + slack)
+        reach = max(reach, r)
+        on = a == end and math.dist(start, b) >= reach
+        if on and ahead is not None:
+            on = low <= math.remainder(math.atan2(b[1] - start[1], b[0] - start[0]) - ahead, math.tau) <= high
+        if not on:
+            yield start, end
+            start, ahead, reach = a, None, 0
+        end = b
+    yield start, end
+
+
+def _pairs(lines, cell, minlen, gap):
+    """candidate pairs once, in drawing order; each stroke carries half the white, or half the gap between middles, to the
+    meeting cell"""
     grid = defaultdict(list)
+    drawn = [list(_chords(p.segs)) if p.curved else p.segs for p in lines]
     for pi, p in enumerate(lines):
-        for si, (a, b) in enumerate(p.segs):
-            if math.dist(a, b) < minlen:
+        for si, (a, b) in enumerate(drawn[pi]):
+            length = math.dist(a, b)
+            if length < minlen:
                 continue
-            for gx in range(int(min(a[0], b[0]) // cell), int(max(a[0], b[0]) // cell) + 2):
-                for gy in range(int(min(a[1], b[1]) // cell), int(max(a[1], b[1]) // cell) + 2):
-                    grid[(gx, gy)].append((pi, si))
-    runs = {}                                           # (pi, qi) -> [length, where]
-    done = set()
-    for cellsegs in grid.values():
-        for i, (pi, si) in enumerate(cellsegs):
-            for qi, sj in cellsegs[i + 1:]:
-                key = (pi, si, qi, sj) if (pi, si) < (qi, sj) else (qi, sj, pi, si)
-                if key in done:
-                    continue
-                done.add(key)
-                if pi == qi and (lines[pi].closed or abs(si - sj) <= 1):
-                    continue
-                s, q = lines[key[0]].segs[key[1]], lines[key[2]].segs[key[3]]
-                if math.dist(*s) < math.dist(*q):
-                    s, q = q, s
-                run, at = _beside(s, q, gap, touch)
-                if run > 0:
-                    r = runs.setdefault((key[0], key[2]), [0.0, at])
-                    r[0] += run
-    found, per = [], defaultdict(list)
-    for (pi, qi), (run, at) in sorted(runs.items(), key=lambda kv: -kv[1][0]):
-        if run >= DOUBLE_RUN:
-            per[tuple(sorted((lines[pi].layer or '', lines[qi].layer or '')))].append((run, at, pi == qi))
-    if kept:
-        n = sum(len(h) for h in per.values())
-        return [('warning', 'double', f'{n} pairs of lines run side by side under {gap:g} pt, kept as the model has them',
-                 next(iter(per.values()))[0][1])] if n else []
-    for (la, lb), hits in per.items():
-        for run, at, own in hits[:DOUBLE_EACH]:
+            # a chord's angle to the curve at its ends
+            bend = 4 * CHORD_TOL / length if p.curved else 0
+            width = p.wide(a, b)
+            pad = max(width + WHITE, gap) / 2
+            item = pi, si, length, bend, width
+            seen = set()
+            for key in _cells(a, b, cell, pad):
+                bucket = grid[key]
+                for other in bucket:
+                    if other in seen:
+                        continue
+                    seen.add(other)
+                    qi, sj, size, turn, wide = other
+                    if qi == pi and p.closed:
+                        continue
+                    s, q = drawn[qi][sj], (a, b)
+                    if length > size:
+                        s, q, long, short = q, s, length, size
+                    else:
+                        long, short = size, length
+                    yield qi, pi, s, q, long, short, pi == qi and si == sj + 1, bend + turn, wide, width
+                bucket.append(item)
+
+
+def _part(left, right, low, high):
+    """where on a run, from 0 to 1, an offset going evenly from left to right lies from low up to high"""
+    if abs(right - left) < 1e-9:
+        return (0, 1) if low <= left < high else (0, 0)
+    u, v = sorted(((low - left) / (right - left), (high - left) / (right - left)))
+    return max(0, u), min(1, v)
+
+
+def doubles(lines, gap, minlen, touch, kept=False, *, roles=None, model=False):
+    """measure overlaps on the longer segment's axis; locate each path pair at its longest stretch"""
+    roles = roles or {}
+    model = model or kept
+    parallel = math.sin(math.radians(PARALLEL_DEG))
+    overlap = math.sin(math.radians(DOUBLE_DEG))
+    flush = touch if model else DUPLICATE_OFF           # a model's lines past touch are measured as doubles
+    runs, covered = {}, {}
+    laid = []                                           # overlaps
+
+    def add(target, key, run, at, offset=0, white=0, fringe=0):
+        summed, best = target.get(key, (0, 0))[:2]
+        if run > best:
+            target[key] = [summed + run, run, at, offset, white, fringe]
+        else:
+            target[key][0] += run
+
+    for i, j, s, q, length, size, adjacent, bend, wi, wj in _pairs(lines, max(gap * 2, 1), minlen, gap):
+        (x, y), (a, b) = s
+        (c, d), (e, f) = q
+        ux, uy = (a - x) / length, (b - y) / length
+        sine = abs(ux * (f - d) - uy * (e - c)) / size
+        if sine > overlap + bend:
+            continue
+        t0, t1 = (c - x) * ux + (d - y) * uy, (e - x) * ux + (f - y) * uy
+        lo, hi = max(0, min(t0, t1)), min(length, max(t0, t1))
+        run = hi - lo
+        if run <= 0:
+            continue
+        n0, n1 = (d - y) * ux - (c - x) * uy, (f - y) * ux - (e - x) * uy
+        slope = (n1 - n0) / (t1 - t0)
+        left, right = n0 + (lo - t0) * slope, n0 + (hi - t0) * slope
+        p, r = lines[i], lines[j]
+        if run > minlen and max(abs(left), abs(right)) <= flush:
+            if not (roles.get(p.layer) == roles.get(r.layer) == 'cut' and wj > wi):
+                mid = (lo + hi) / 2
+                laid.append((run, p.layer, r.layer, (x + ux * mid, y + uy * mid)))
+            if not model:
+                continue
+        if adjacent or (model and (roles.get(p.layer) == 'hidden') != (roles.get(r.layer) == 'hidden')):
+            continue
+        heavy, light = max(wi, wj), min(wi, wj)
+        if model:
+            # HL checks the same centre-line clearance it uses to simplify the model
+            run, at = _beside(s, q, gap, touch)
+            if run:
+                add(runs, (i, j), run, at)
+            continue
+        if sine > parallel + bend:
+            continue
+        # offsets between middles, either side: inside the heavier stroke, then a double out to the house's gap or the white
+        inner = (heavy - light) / 2 + FRINGE + 1e-9
+        outer = max(gap, (heavy + light) / 2 + WHITE) - 1e-9
+        for target, low, high in ((covered, -inner, inner), (runs, inner, outer), (runs, -outer, -inner)):
+            u, v = _part(left, right, low, high)
+            if v > u:
+                mid, offset = lo + run * (u + v) / 2, abs(left + (right - left) * (u + v) / 2)
+                add(target, (i, j), run * (v - u), (x + ux * mid, y + uy * mid),
+                    offset, offset - (heavy + light) / 2, offset - (heavy - light) / 2)
+
+    enough = DOUBLE_RUN - 1e-6
+    groups = defaultdict(list)
+    for (i, j), (run, _, at, offset, white, fringe) in runs.items():
+        if run >= enough:
+            layers = tuple(sorted((lines[i].layer or '', lines[j].layer or '')))
+            # what shows: the length, by how far the white has closed or, once it has, by how much the two are wider than
+            # the heavier alone, whose width is 2 * offset - white - fringe; a model's doubles by their length
+            seen = fringe / (2 * offset - white - fringe) if white < 0 else 1 - white / gap
+            groups[layers, i == j].append((run * seen, run, at, offset, white, fringe))
+    if kept and groups:
+        hits = sorted((h for g in groups.values() for h in g), key=lambda h: -h[1])
+        yield ('double', '', [h[2] for h in hits], lambda at, _, n=len(hits):
+               f'{n} pairs of lines run side by side under {gap:g} pt, kept as the model has them')
+        groups = {}
+    for hits in groups.values():
+        hits.sort(key=lambda h: h[:2], reverse=True)
+    for ((la, lb), own), hits in sorted(groups.items(), key=lambda g: (any(map(_soft, g[0][0])), -g[1][0][0])):
+        def say(at, i, la=la, lb=lb, own=own, hits=hits):
+            _, run, _, offset, white, fringe = hits[i]
+            if model:
+                measure = f'under {gap:g} pt apart'
+            else:
+                space = f'{white:.2f} pt white' if white >= 0 else f'{-white:.2f} pt ink overlap'
+                measure = f'{offset:.2f} pt apart with {space}, {fringe:.2f} pt fringe'
             what = f'{la}: a line runs beside itself' if own else f'{la} / {lb}: two lines run side by side'
-            found.append(('warning', 'double', f'{what} under {gap:g} pt apart for {run:.1f} pt near {_fmt(at)}', at))
-        if len(hits) > DOUBLE_EACH:
-            found.append(('warning', 'double', f'{la} / {lb}: {len(hits) - DOUBLE_EACH} more pairs side by side under {gap:g} pt', hits[DOUBLE_EACH][1]))
-    return found
+            if len(hits) > 1:
+                what = (f'{la}: {len(hits)} lines run beside themselves' if own else f'{la} / {lb}: {len(hits)} pairs of lines '
+                        'run side by side') + f', the worst{_rest(i)}'
+            return f'{what} {measure} for {run:.1f} pt near {at}'
+        yield 'double', f'{la} beside itself ({len(hits)})' if own else f'{la} / {lb} ({len(hits)})', [h[2] for h in hits], say
+    if laid:
+        laid.sort(key=lambda h: -h[0])
+        yield ('duplicate', '', [h[3] for h in laid], lambda at, i: f'{len(laid)} overlaps ({sum(h[0] for h in laid):.1f} pt); '
+               f'longest{_rest(i)} {laid[i][1]} / {laid[i][2]}: {laid[i][0]:.2f} pt at {at}')
+    inside = sorted(((v[0], i, j, v[2]) for (i, j), v in covered.items() if v[0] >= enough and
+                     ((i, j) not in runs or runs[i, j][0] < enough)), reverse=True)
+    if inside:
+        yield ('covered', '', [h[3] for h in inside], lambda at, i: f'{len(inside)} pairs with one stroke inside the other or out '
+               f'of it by {FRINGE:g} pt at most; longest{_rest(i)} {lines[inside[i][1]].layer} / {lines[inside[i][2]].layer}: '
+               f'{inside[i][0]:.1f} pt at {at}')
 
 
 def _fmt(p):
     return f'({p[0]:.1f}, {p[1]:.1f})'
+
+
+def _places(pts):
+    return ', '.join(dict.fromkeys(map(_fmt, pts)))
 
 
 _SUSPECTS = {}
@@ -827,7 +1377,7 @@ def main(argv):
     for f in files:
         f = Path(f).absolute()
         t = load(f)
-        data = read_svg(f) if f.suffix.lower() == '.svg' else read_dxf(f, scale)
+        data = read_svg(f, curve_tol=CURVE_TOL) if f.suffix.lower() == '.svg' else read_dxf(f, scale)
         if scale and data['units'] == 'pt':
             data['scale'] = scale
         found = check(data, t)
@@ -849,7 +1399,7 @@ def main(argv):
                                                       for a, b, c, _, x in found]), ensure_ascii=False))
             continue
         print(f'{f.name}: {len(data["paths"])} paths, {len(data["texts"])} labels, 1:{data["scale"]:g}' if data['scale'] else f'{f.name}')
-        for level, kind, msg, _, cause in sorted(found, key=lambda x: (x[0] != 'error', x[1])):
+        for level, kind, msg, _, cause in sorted(found, key=lambda x: x[0] != 'error'):
             print(f'  {level:7} {kind:10} {msg}' + (f'; probably the model ({cause["confidence"]}): {cause["why"]}' if cause else ''))
         print(f'  {len(errors)} errors, {len(found) - len(errors)} warnings')
     return 1 if bad else 0

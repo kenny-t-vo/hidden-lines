@@ -57,10 +57,19 @@ line-end checks. Paths marked data-free-ends="true" carry deliberate mark or vis
 not structural joins; their ends are skipped, but their weights and linework are checked.
 SVG styles come from attributes, class rules in <style>, then style attributes;
 a length in px is a user unit. Curves in an SVG are flattened to within 0.002 pt.
+
+Time: every byte of the drawing is read, since any path may hold a fault, so the least is its parse, and to say whether two of n
+lines lie within a distance is the closeness problem, n log n in the algebraic decision tree model (Ben-Or, 1983). Hashing
+to a grid uses the floor function and is outside that model: a segment goes in the cells its stroke and half the white round
+it meet, about its length over the cell for a stroke narrower than one and its area over the cell's for a wider, and is
+paired with what shares one, so the search is linear in those cells and in the pairs that share one. The pairs reported can
+be n squared of them on a drawing that lays every line on every other, which no method avoids listing; and a place a finding
+may be told of is compared with every one told of within a cell of it, k squared for k findings in one place.
 """
-import json, math, re
+import gc, json, math, re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from functools import lru_cache, partial
 from statistics import median
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -70,6 +79,9 @@ LINE_ROLES = {'cut', 'outline', 'accent', 'medium', 'light', 'fine', 'hidden', '
 TAG = re.compile(r'\{([a-z]+)\}')
 NUMBER = r'[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?'
 POINT = r'-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?'
+PLAIN = re.compile(f'M {POINT}(?: L {POINT})+').fullmatch       # straight, open, as the kit writes a line
+CURVED = re.compile('[CcSsQqTtAa]').search
+CLIP_REF = re.compile(r'\s*url\(#([^)]+)\)\s*').fullmatch
 
 
 class Path2:
@@ -78,9 +90,26 @@ class Path2:
     uneven = None                                       # (the width as written, a b c d of its transform) where it scales unevenly
     def __init__(self, layer, segs, closed, kind, src, width=None, stroke=None, fill=None, clip=None, want=None, free_ends=False):
         self.free_ends = free_ends
-        self.layer, self.segs, self.closed, self.kind, self.src = layer, segs, closed, kind, src
+        self.layer, self.closed, self.kind, self.src = layer, closed, kind, src
+        if callable(segs):
+            self.later = segs
+        else:
+            self.segs = segs
         self.width, self.stroke, self.fill, self.clip = width, stroke, fill, clip
         self.want = want                                # the weight its sublayer sets (data-weight), a band or pt
+
+    def __getattr__(self, name):
+        """segs a check first asks for, of a circle whose chords were left (later)"""
+        if name != 'segs' or 'later' not in self.__dict__:
+            raise AttributeError(name)
+        self.segs = self.later()
+        return self.segs
+
+    def start(self):
+        if 'segs' in self.__dict__:
+            return self.segs[0][0]
+        m, cx, cy, rx, _, _ = self.later.args
+        return _ap(m, (cx + rx, cy))
 
     def ends(self):
         if self.closed or self.free_ends or not self.segs:
@@ -182,8 +211,9 @@ def _arc_pts(x1, y1, rx, ry, phi, fa, fs, x2, y2, n=12, tol=None):
 
 def _path_subpaths(d, tol=None):
     """svg path data to [(points, closed)], curves sampled"""
-    if tol and d.startswith('M ') and re.fullmatch(f'M {POINT}(?: L {POINT})+', d):
-        return [([tuple(map(float, xy.split(','))) for xy in d[2:].split(' L ')], False)]
+    if tol and PLAIN(d):
+        v = map(float, d[2:].replace(' L ', ',').split(','))
+        return [(list(zip(v, v)), False)]
     previous, control = None, None
     toks = re.findall('[MmLlHhVvCcSsQqTtAaZz]|' + NUMBER, d)
     i, cmd, cur, start, subs, pts = 0, None, (0.0, 0.0), (0.0, 0.0), [], []
@@ -274,6 +304,9 @@ def _path_subpaths(d, tol=None):
 STYLE_KEYS = ('stroke', 'stroke-width', 'fill', 'display', 'font-size', 'letter-spacing', 'text-anchor')
 
 
+STYLED = frozenset(STYLE_KEYS + ('class', 'style'))
+
+
 def _decls(css):
     out = {}
     for part in (css or '').split(';'):
@@ -285,16 +318,19 @@ def _decls(css):
 
 
 def _style(el, inherited, classes=None):
+    if STYLED.isdisjoint(el.keys()):
+        return inherited
     s = dict(inherited)
-    for k in STYLE_KEYS:
-        if el.get(k) is not None:
-            s[k] = el.get(k)
+    for k, v in el.items():
+        if k in STYLE_KEYS:
+            s[k] = v
     for c in (el.get('class') or '').split():
         s.update((classes or {}).get(c, {}))
     s.update(_decls(el.get('style')))
     return s
 
 
+@lru_cache(4096)
 def _len(v):
     """an svg length in user units: a bare number or px; None for any other unit"""
     m = re.fullmatch(rf'\s*({NUMBER})(?:px)?\s*', str(v))
@@ -330,9 +366,32 @@ def _text_box(at, w, cap, fx, fy, rot):
     return [(at[0] + dx * c + dy * s, at[1] - dx * s + dy * c) for dx, dy in ((x0, top), (x1, top), (x1, base), (x0, base))]
 
 
+def _ring(cx, cy, rx, ry, n):
+    return [(cx + rx * math.cos(math.tau * i / n), cy + ry * math.sin(math.tau * i / n)) for i in range(n)]
+
+
+def _chorded(m, *ring):
+    """the segments of an ellipse's ring of points, through the transform m"""
+    pts = [_ap(m, p) for p in _ring(*ring)] if m != (1, 0, 0, 1, 0, 0) else _ring(*ring)
+    pts.append(pts[0])
+    return [(a, b) for a, b in zip(pts, pts[1:]) if a != b]
+
+
+def _clear(m, cx, cy, rx, ry, clip):
+    """whether an ellipse is sure to have chords on paper and none of them meets the window's edge, so that they can wait
+    until a check asks: most of a planted sheet's segments are of filled dots, which no check of lines looks at"""
+    x, y = _ap(m, (cx, cy))
+    if not all(map(math.isfinite, (*m, cx, cy, rx, ry))):
+        return False
+    if min(rx, ry) < 1e-3 or abs(m[0] * m[3] - m[1] * m[2]) < 1e-6 or max(abs(cx), abs(cy), abs(x), abs(y)) > 1e6:
+        return False
+    w, h = abs(m[0]) * rx + abs(m[2]) * ry + 1e-6, abs(m[1]) * rx + abs(m[3]) * ry + 1e-6
+    return not clip or (clip[0] < x - w and x + w < clip[2] and clip[1] < y - h and y + h < clip[3])
+
+
 def read_svg(path, *, curve_tol=None):
     root = ET.parse(path).getroot()
-    ns = lambda tag: tag.split('}')[-1]
+    ns = lru_cache(None)(lambda tag: tag.split('}')[-1])
     meta = {}
     for el in root:
         if ns(el.tag) == 'desc' and el.text:
@@ -358,7 +417,8 @@ def read_svg(path, *, curve_tol=None):
         if el.get('transform'):
             m = _mat_mul(m, _parse_transform(el.get('transform')))
         style = _style(el, style, classes)
-        ref = re.fullmatch(r'\s*url\(#([^)]+)\)\s*', el.get('clip-path') or '')
+        ref = el.get('clip-path')
+        ref = ref and CLIP_REF(ref)
         if ref and ref.group(1) in clips:
             a, b = (_ap(m, p) for p in clips[ref.group(1)])
             clip = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
@@ -379,7 +439,7 @@ def read_svg(path, *, curve_tol=None):
         if tag in ('defs', 'clipPath', 'title', 'desc', 'metadata', 'style'):
             return
         w = _len(style.get('stroke-width'))
-        sub = []
+        sub, later = [], None
         tol = curve_tol
         if tol and m[:4] != (1, 0, 0, 1):
             # largest singular value: paper points per user unit under the full transform
@@ -403,7 +463,10 @@ def read_svg(path, *, curve_tol=None):
             rx = float(el.get('r') or el.get('rx') or 0)
             ry = float(el.get('r') or el.get('ry') or 0)
             n = max(3, _arc_count(max(rx, ry), tol)) if tol and max(rx, ry) > 0 else 24
-            sub = [([(cx + rx * math.cos(math.tau * i / n), cy + ry * math.sin(math.tau * i / n)) for i in range(n)], True)]
+            if _clear(m, cx, cy, rx, ry, clip):
+                sub, later = [((), True)], partial(_chorded, m, cx, cy, rx, ry, n)
+            else:
+                sub = [(_ring(cx, cy, rx, ry, n), True)]
         elif tag == 'text':
             if el.get('data-knockout') == 'halo':          # a label's paper halo, not a label
                 return
@@ -416,20 +479,26 @@ def read_svg(path, *, curve_tol=None):
             corners = [_ap(m, p) for p in ((x0, y - 0.7 * size), (x0 + wdt, y - 0.7 * size), (x0 + wdt, y), (x0, y))]
             texts.append(dict(layer=layer, text=txt, box=corners, masks=el.get('data-knockout') is not None))
             return
-        curved = bool(tol) and (tag in ('circle', 'ellipse') or bool(re.search('[CcSsQqTtAa]', el.get('d', ''))))
+        curved = bool(tol) and (tag in ('circle', 'ellipse') or tag == 'path' and bool(CURVED(el.get('d', ''))))
         for pts, closed in sub:
-            if m != (1, 0, 0, 1, 0, 0):
-                pts = [_ap(m, p) for p in pts]
-            if closed and pts[0] != pts[-1]:
-                pts = pts + [pts[0]]
-            segs = [(a, b) for a, b in zip(pts, pts[1:]) if a != b]
-            if clip and not all(clip[0] <= x <= clip[2] and clip[1] <= y <= clip[3] for x, y in pts):
-                segs = [s for s in (_clip_seg(a, b, clip) for a, b in segs) if s and s[0] != s[1]]
+            segs = later
+            if not later:
+                if m != (1, 0, 0, 1, 0, 0):
+                    pts = [_ap(m, p) for p in pts]
+                if closed and pts[0] != pts[-1]:
+                    pts = pts + [pts[0]]
+                segs = [(a, b) for a, b in zip(pts, pts[1:]) if a != b]
+                if clip and segs:
+                    xs, ys = zip(*pts)
+                    if min(xs) < clip[0] or max(xs) > clip[2] or min(ys) < clip[1] or max(ys) > clip[3]:
+                        segs = [s for s in (_clip_seg(a, b, clip) for a, b in segs) if s and s[0] != s[1]]
             if segs:
                 scale_m = math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
                 paths.append(Path2(layer, segs, closed, tag, el.get('id', ''), w * scale_m if w is not None else None,
                                    style.get('stroke'), style.get('fill'), clip, want, el.get('data-free-ends') == 'true'))
                 paths[-1].curved = curved
+                if m[:4] == (1, 0, 0, 1):
+                    continue
                 a, b, c, d = m[:4]
                 even = sorted((math.hypot(a + d, b - c), math.hypot(a - d, b + c)))     # the lesser is 0 at one scale both ways
                 if w is not None and even[0] > 1e-9 * even[1]:
@@ -438,6 +507,7 @@ def read_svg(path, *, curve_tol=None):
             walk(ch, m, style, layer, clip, want)
 
     walk(root, (1, 0, 0, 1, 0, 0), {}, None)
+    walk = None                                         # it names itself, a cycle that held every path until a collection
     scale = float(meta['scale'].split(':')[1]) if meta.get('scale') else None
     return dict(paths=paths, texts=texts, roles=layer_roles, scale=scale, k=1.0, units='pt', order=order,
                 kind=meta.get('kind'), doubles=meta.get('doubles'))
@@ -582,6 +652,23 @@ def role_of(layer, t, svg_roles):
     return None, None
 
 
+class _Places:
+    """places told of, in cells a little wider than PLACE, so those within it of a point lie in the nine round it"""
+    CELL = 6.06             # pt, over PLACE
+
+    def __init__(self):
+        self.cells = defaultdict(list)
+
+    def add(self, p, kind):
+        self.cells[p[0] // self.CELL, p[1] // self.CELL].append((p, kind))
+
+    def at(self, p):
+        """the kinds told of within PLACE of p"""
+        x, y = p[0] // self.CELL, p[1] // self.CELL
+        return [kind for i in (x - 1, x, x + 1) for j in (y - 1, y, y + 1) for q, kind in self.cells.get((i, j), ())
+                if math.dist(p, q) <= PLACE]
+
+
 def check(data, t):
     near, minlen = t['lint']['near_pt'], t['lint']['min_len_pt']
     if data['units'] == 'pt':
@@ -676,23 +763,26 @@ def check(data, t):
                             first, widest, other = distance, width, lines[qi].layer
                 if first <= AHEAD:
                     gaps[p.layer, other].append((first, e))
-    named = [(at, None) for *_, at in found[:FIRST]]    # places told so far, and the kind of finding there
+    named = _Places()                                   # places told so far, and the kind of finding there
+    for *_, at in found[:FIRST]:
+        named.add(at, None)
 
     def tell(kind, pts, say, most=PLACES, drop=False):
         """add a finding by the first of its places, worst first, that no line above names; one with none left says so in
         the first lines, and with drop is left out, False, where a line of its own kind has told of it"""
         got = []
         for i, p in enumerate(pts):
-            if all(math.dist(p, q) > PLACE for q, _ in named) and all(math.dist(p, pts[j]) > PLACE for j in got):
+            if not named.at(p) and all(math.dist(p, pts[j]) > PLACE for j in got):
                 got.append(i)
                 if len(got) == most:
                     break
-        if not got and drop and any(k == kind and math.dist(pts[0], q) <= PLACE for q, k in named):
+        if not got and drop and kind in named.at(pts[0]):
             return False
         if not got and len(found) >= FIRST:
             got = [0]
         at = [pts[i] for i in got]
-        named.extend((p, kind) for p in at)
+        for p in at:
+            named.add(p, kind)
         found.append(('warning', kind, say(_places(at) if at else 'a place named above', got[0] if got else 0), at[0] if at else pts[0]))
         return True
 
@@ -734,24 +824,28 @@ def check(data, t):
     # weights and colours (svg)
     if data['units'] == 'pt' and data['scale']:
         hexes = {c['hex'].lower() for n, c in t['colors'].items() if not n.startswith('_')}
-        for p in data['paths']:
-            r = roles.get(p.layer)
-            lid = (p.layer or '').replace(' ', '_')
-            want = None
+        wants = {}                                      # (layer, its sublayer's weight): the weight set there
+
+        def set_at(layer, given):
+            lid = (layer or '').replace(' ', '_')
             try:
-                if p.want:                              # its sublayer's own weight
-                    want = t.weight(float(p.want) if re.fullmatch(r'[\d.]+', p.want) else p.want, data['scale'])
-                else:
-                    for kind in ('drawing', 'map'):
-                        ids = [L['id'] for L in t['layers'][kind] if L['id'].replace(' ', '_') == lid]
-                        if ids:
-                            want = t.look(kind, ids[0], data['scale'])['weight']
-                            break
-                    else:
-                        if r in t['roles'] and t['roles'][r].get('weight'):
-                            want = t.weight(t['roles'][r]['weight'], data['scale'])
+                if given:                               # its sublayer's own weight
+                    return t.weight(float(given) if re.fullmatch(r'[\d.]+', given) else given, data['scale'])
+                for kind in ('drawing', 'map'):
+                    ids = [L['id'] for L in t['layers'][kind] if L['id'].replace(' ', '_') == lid]
+                    if ids:
+                        return t.look(kind, ids[0], data['scale'])['weight']
+                r = roles.get(layer)
+                if r in t['roles'] and t['roles'][r].get('weight'):
+                    return t.weight(t['roles'][r]['weight'], data['scale'])
             except KeyError:
                 pass
+
+        for p in data['paths']:
+            r = roles.get(p.layer)
+            if (p.layer, p.want) not in wants:
+                wants[p.layer, p.want] = set_at(p.layer, p.want)
+            want = wants[p.layer, p.want]
             if want and p.width and p.stroke not in (None, 'none') and r in LINE_ROLES:
                 # an uneven scale prints each direction of a path at its own width: the one farthest off is told
                 width, at = max(((round(p.wide(*s), 3) if p.uneven else p.width, s[0]) for s in (p.segs if p.uneven else p.segs[:1])),
@@ -760,7 +854,7 @@ def check(data, t):
                     repeats['weight', f'{p.layer}: {width:g} pt where {r} is {want:g} pt at 1:{data["scale"]:g}'].append(at)
             for c in (p.stroke, p.fill):
                 if c and c.startswith('#') and _hex6(c) not in hexes:
-                    repeats['colour', f'{p.layer}: {c} is not a token colour'].append(p.segs[0][0])
+                    repeats['colour', f'{p.layer}: {c} is not a token colour'].append(p.start())
 
     # labels crossing linework; a label with a knockout masks the layers under its own
     order = data.get('order') or {}
@@ -1194,30 +1288,35 @@ def _chords(segs):
     yield start, end
 
 
-def _pairs(lines, cell, minlen, gap):
+def _pairs(lines, cell, minlen, gap, sine=math.inf):
     """candidate pairs once, in drawing order; each stroke carries half the white, or half the gap between middles, to the
-    meeting cell"""
-    grid = defaultdict(list)
+    meeting cell. sine: of the widest angle between two that the caller keeps; nine pairs in ten on a plan are past it, and
+    are dropped, with a margin for rounding, before anything else is asked of them"""
+    grid, met = defaultdict(list), []                   # met: by segment, the last one it was paired with
     drawn = [list(_chords(p.segs)) if p.curved else p.segs for p in lines]
+    sine += 1e-9
     for pi, p in enumerate(lines):
+        closed, curved = p.closed, p.curved
+        width = None if p.uneven else p.wide(None, None)
         for si, (a, b) in enumerate(drawn[pi]):
             length = math.dist(a, b)
             if length < minlen:
                 continue
             # a chord's angle to the curve at its ends
-            bend = 4 * CHORD_TOL / length if p.curved else 0
-            width = p.wide(a, b)
+            bend = 4 * CHORD_TOL / length if curved else 0
+            if p.uneven:
+                width = p.wide(a, b)
             pad = max(width + WHITE, gap) / 2
-            item = pi, si, length, bend, width
-            seen = set()
+            n, ux, uy, turned = len(met), (b[0] - a[0]) / length, (b[1] - a[1]) / length, sine + bend
+            met.append(-1)
+            item = n, ux, uy, pi, si, length, bend, width
             for key in _cells(a, b, cell, pad):
                 bucket = grid[key]
-                for other in bucket:
-                    if other in seen:
+                for k, vx, vy, qi, sj, size, turn, wide in bucket:
+                    if not -turned - turn <= ux * vy - uy * vx <= turned + turn or met[k] == n:
                         continue
-                    seen.add(other)
-                    qi, sj, size, turn, wide = other
-                    if qi == pi and p.closed:
+                    met[k] = n
+                    if qi == pi and closed:
                         continue
                     s, q = drawn[qi][sj], (a, b)
                     if length > size:
@@ -1253,7 +1352,7 @@ def doubles(lines, gap, minlen, touch, kept=False, *, roles=None, model=False):
         else:
             target[key][0] += run
 
-    for i, j, s, q, length, size, adjacent, bend, wi, wj in _pairs(lines, max(gap * 2, 1), minlen, gap):
+    for i, j, s, q, length, size, adjacent, bend, wi, wj in _pairs(lines, max(gap * 2, 1), minlen, gap, overlap):
         (x, y), (a, b) = s
         (c, d), (e, f) = q
         ux, uy = (a - x) / length, (b - y) / length
@@ -1373,33 +1472,42 @@ def main(argv):
         return 2
     files = [a for a in argv if not a.startswith('--') and not re.fullmatch(r'\d+(\.\d+)?', a)]
     scale = float(argv[argv.index('--scale') + 1].split(':')[-1]) if '--scale' in argv else None
-    bad = 0
+    bad, collecting = 0, gc.isenabled()
     for f in files:
-        f = Path(f).absolute()
-        t = load(f)
-        data = read_svg(f, curve_tol=CURVE_TOL) if f.suffix.lower() == '.svg' else read_dxf(f, scale)
-        if scale and data['units'] == 'pt':
-            data['scale'] = scale
-        found = check(data, t)
-        found = [x + (cause_of(x[3], f, t),) for x in found]
-        if data.get('kind') == 'word':
-            try:
-                from . import word
-            except ImportError:
-                word = None
-            if word is not None:
-                allowed = word.allowed_colours(f)
-                found = [x for x in found if x[:2] != ('warning', 'colour')
-                         or _hex6(x[2].rsplit(': ', 1)[-1].split()[0]) not in allowed]
-                found += [(level, kind, msg, None, None) for level, kind, msg in word.lint(f)]
-        errors = [x for x in found if x[0] == 'error']
-        bad += len(errors)
-        if '--json' in argv:
-            print(json.dumps(dict(file=str(f), found=[dict(level=a, kind=b, msg=c, **(dict(cause=x) if x else {}))
-                                                      for a, b, c, _, x in found]), ensure_ascii=False))
-            continue
-        print(f'{f.name}: {len(data["paths"])} paths, {len(data["texts"])} labels, 1:{data["scale"]:g}' if data['scale'] else f'{f.name}')
-        for level, kind, msg, _, cause in sorted(found, key=lambda x: x[0] != 'error'):
-            print(f'  {level:7} {kind:10} {msg}' + (f'; probably the model ({cause["confidence"]}): {cause["why"]}' if cause else ''))
-        print(f'  {len(errors)} errors, {len(found) - len(errors)} warnings')
+        gc.disable()                                    # millions of points and no cycles among them: two fifths of the time
+        try:
+            bad += _report(Path(f).absolute(), scale, '--json' in argv)
+        finally:
+            if collecting:
+                gc.enable()
     return 1 if bad else 0
+
+
+def _report(f, scale, as_json):
+    """check one drawing and print what is found: its number of errors"""
+    t = load(f)
+    data = read_svg(f, curve_tol=CURVE_TOL) if f.suffix.lower() == '.svg' else read_dxf(f, scale)
+    if scale and data['units'] == 'pt':
+        data['scale'] = scale
+    found = check(data, t)
+    found = [x + (cause_of(x[3], f, t),) for x in found]
+    if data.get('kind') == 'word':
+        try:
+            from . import word
+        except ImportError:
+            word = None
+        if word is not None:
+            allowed = word.allowed_colours(f)
+            found = [x for x in found if x[:2] != ('warning', 'colour')
+                     or _hex6(x[2].rsplit(': ', 1)[-1].split()[0]) not in allowed]
+            found += [(level, kind, msg, None, None) for level, kind, msg in word.lint(f)]
+    errors = [x for x in found if x[0] == 'error']
+    if as_json:
+        print(json.dumps(dict(file=str(f), found=[dict(level=a, kind=b, msg=c, **(dict(cause=x) if x else {}))
+                                                  for a, b, c, _, x in found]), ensure_ascii=False))
+        return len(errors)
+    print(f'{f.name}: {len(data["paths"])} paths, {len(data["texts"])} labels, 1:{data["scale"]:g}' if data['scale'] else f'{f.name}')
+    for level, kind, msg, _, cause in sorted(found, key=lambda x: x[0] != 'error'):
+        print(f'  {level:7} {kind:10} {msg}' + (f'; probably the model ({cause["confidence"]}): {cause["why"]}' if cause else ''))
+    print(f'  {len(errors)} errors, {len(found) - len(errors)} warnings')
+    return len(errors)
